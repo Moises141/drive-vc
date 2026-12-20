@@ -2,18 +2,22 @@ package com.example.drive_vc.transport
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothSocket
-import android.os.Build
 import android.util.Log
 import com.example.drive_vc.ble.DriveVcConstants
 import com.example.drive_vc.model.Member
 import com.example.drive_vc.model.Packet
 import com.example.drive_vc.model.PacketType
+import com.example.drive_vc.security.KeyExchange
 import com.example.drive_vc.security.PinAuth
+import com.example.drive_vc.security.ReplayWindow
 import com.example.drive_vc.security.SessionCrypto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,9 +25,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class ConnectionState {
     object Disconnected : ConnectionState()
@@ -34,16 +39,30 @@ sealed class ConnectionState {
     data class Error(val message: String) : ConnectionState()
 }
 
-class ClientConnection(
-    private val device: BluetoothDevice,
+class ClientConnection private constructor(
+    private val device: BluetoothDevice?,
     private val clientId: String,
     private val clientAlias: String,
-    private val pin: String = ""
+    private val pin: String,
+    private val transportFactory: (suspend () -> TransportSocket)?,
+    private val handshakeTimeoutMs: Long
 ) {
 
-    private var socket: BluetoothSocket? = null
-    private val clientJob = Job()
+    constructor(
+        device: BluetoothDevice,
+        clientId: String,
+        clientAlias: String,
+        pin: String = ""
+    ) : this(device, clientId, clientAlias, pin, null, DEFAULT_HANDSHAKE_TIMEOUT_MS)
+
+    @Volatile
+    private var transport: TransportSocket? = null
+    private val clientJob = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + clientJob)
+    private val closed = AtomicBoolean(false)
+    private val replayWindow = ReplayWindow()
+    private val outboundChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private var writerJob: Job? = null
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -54,167 +73,240 @@ class ClientConnection(
     private val _incomingAudioPackets = MutableSharedFlow<Packet>(extraBufferCapacity = 64)
     val incomingAudioPackets: SharedFlow<Packet> = _incomingAudioPackets.asSharedFlow()
 
+    @Volatile
     var sessionKey: ByteArray? = null
         private set
 
-    private var sequenceNumber = 0L
+    @Volatile
+    var assignedMemberId: String? = null
+        private set
+
+    private val sequenceNumber = AtomicLong(0L)
 
     @SuppressLint("MissingPermission")
     fun connect() {
         if (_connectionState.value == ConnectionState.Connecting ||
             _connectionState.value == ConnectionState.Connected
-        ) {
-            return
-        }
+        ) return
 
         _connectionState.value = ConnectionState.Connecting
         scope.launch {
             try {
-                socket = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    try {
-                        device.createInsecureL2capChannel(0) // dynamic channel
-                    } catch (e: Exception) {
-                        Log.w(TAG, "L2CAP connection failed, falling back to RFCOMM", e)
-                        device.createRfcommSocketToServiceRecord(DriveVcConstants.RFCOMM_UUID)
-                    }
+                val createdTransport = if (transportFactory != null) {
+                    transportFactory.invoke()
                 } else {
-                    device.createRfcommSocketToServiceRecord(DriveVcConstants.RFCOMM_UUID)
+                    val btDevice = requireNotNull(device) { "BluetoothDevice is required" }
+                    val socket = btDevice.createInsecureRfcommSocketToServiceRecord(
+                        DriveVcConstants.RFCOMM_UUID
+                    )
+                    socket.connect()
+                    Log.d(TAG, "Connected RFCOMM socket")
+                    BluetoothTransportSocket(socket)
                 }
-
-                socket?.connect()
-                Log.d(TAG, "Connected Bluetooth socket to device ${device.address}")
-
-                executeHandshake()
+                transport = createdTransport
+                startWriter(createdTransport)
+                executeHandshake(createdTransport)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Error connecting to device", e)
-                _connectionState.value = ConnectionState.Error(e.message ?: "Connection failed")
-                disconnect()
+                closeSession(ConnectionState.Error(e.message ?: "Connection failed"))
             }
         }
     }
 
-    private fun executeHandshake() {
-        val currentSocket = socket ?: return
-        val inputStream = currentSocket.inputStream
-        val outputStream = currentSocket.outputStream
+    private fun startWriter(currentTransport: TransportSocket) {
+        writerJob = scope.launch {
+            try {
+                val out = currentTransport.outputStream
+                for (frame in outboundChannel) {
+                    out.write(frame)
+                    out.flush()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error writing packet on client connection", e)
+                if (!closed.get()) closeSession(ConnectionState.Disconnected)
+            }
+        }
+    }
 
-        // 1. Send JOIN_REQUEST
-        val joinObj = JSONObject()
-        joinObj.put("clientId", clientId)
-        joinObj.put("clientAlias", clientAlias)
+    private suspend fun executeHandshake(currentTransport: TransportSocket) {
+        val inputStream = currentTransport.inputStream
+        val clientKeyPair = KeyExchange.generateKeyPair()
+        val clientPubKeyBytes = KeyExchange.encodePublicKey(clientKeyPair.public)
+        val clientPubKeyHex = HostServer.toHex(clientPubKeyBytes)
+        var derivedKeys: KeyExchange.DerivedHandshakeKeys? = null
+        var handshakeTranscript: ByteArray? = null
+        var expectedHostProof: ByteArray? = null
 
-        val joinPacket = Packet(
-            type = PacketType.JOIN_REQUEST,
-            senderId = clientId,
-            payload = joinObj.toString().toByteArray(Charsets.UTF_8)
+        val joinPayload = ControlJson.encodeObject(
+            linkedMapOf(
+                "clientAlias" to clientAlias,
+                "clientPubKeyHex" to clientPubKeyHex
+            )
+        ).toByteArray(Charsets.UTF_8)
+        enqueueFrame(
+            Packet(PacketType.JOIN_REQUEST, clientId, payload = joinPayload).toByteArray()
         )
-        joinPacket.writeToStream(outputStream)
 
-        // 2. Read response loop
-        var isHandshakeFinished = false
-        while (!isHandshakeFinished) {
-            val packet = Packet.readFromStream(inputStream)
-            when (packet.type) {
-                PacketType.AUTH_CHALLENGE -> {
-                    _connectionState.value = ConnectionState.Authenticating
-                    val jsonStr = String(packet.payload, Charsets.UTF_8)
-                    val json = JSONObject(jsonStr)
-                    val salt = HostServer.fromHex(json.optString("salt", ""))
-                    val challenge = HostServer.fromHex(json.optString("challenge", ""))
-
-                    val derivedKey = PinAuth.deriveKey(pin, salt)
-                    val hmac = PinAuth.computeHmac(derivedKey, challenge)
-
-                    val authRespObj = JSONObject()
-                    authRespObj.put("hmac", HostServer.toHex(hmac))
-
-                    val authRespPacket = Packet(
-                        type = PacketType.AUTH_RESPONSE,
-                        senderId = clientId,
-                        payload = authRespObj.toString().toByteArray(Charsets.UTF_8)
-                    )
-                    authRespPacket.writeToStream(outputStream)
-                }
-                PacketType.JOIN_ACCEPT -> {
-                    val jsonStr = String(packet.payload, Charsets.UTF_8)
-                    val json = JSONObject(jsonStr)
-                    val sessionKeyHex = json.optString("sessionKeyHex", "")
-                    sessionKey = HostServer.fromHex(sessionKeyHex)
-
-                    _connectionState.value = ConnectionState.Connected
-                    isHandshakeFinished = true
-
-                    // Start reading incoming packets loop
-                    scope.launch {
-                        readLoop()
+        val handshakeDone = AtomicBoolean(false)
+        val handshakeWatchdog = scope.launch {
+            delay(handshakeTimeoutMs)
+            if (!handshakeDone.get() && !closed.get()) {
+                closeSession(ConnectionState.Error("Handshake timed out"))
+            }
+        }
+        try {
+            while (!handshakeDone.get() && !closed.get()) {
+                val packet = Packet.readFromStream(inputStream, Packet.MAX_HANDSHAKE_PAYLOAD_BYTES)
+                when (packet.type) {
+                    PacketType.AUTH_CHALLENGE -> {
+                        _connectionState.value = ConnectionState.Authenticating
+                        val json = ControlJson.parseObject(String(packet.payload, Charsets.UTF_8))
+                        val hostPubKeyBytes = HostServer.fromHex(json["hostPubKeyHex"] ?: "")
+                        val salt = HostServer.fromHex(json["salt"] ?: "")
+                        val challenge = HostServer.fromHex(json["challenge"] ?: "")
+                        val hostPubKey = KeyExchange.decodePublicKey(hostPubKeyBytes)
+                        val sharedSecret = KeyExchange.computeSharedSecret(clientKeyPair, hostPubKey)
+                        val transcript = KeyExchange.buildTranscript(
+                            hostPubKeyBytes, clientPubKeyBytes, salt, challenge
+                        )
+                        val keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
+                        derivedKeys = keys
+                        handshakeTranscript = transcript
+                        val pinKey = PinAuth.deriveKey(pin, salt)
+                        val clientProof = KeyExchange.computeClientProof(
+                            keys.authMacKey, pinKey, challenge
+                        )
+                        expectedHostProof = KeyExchange.computeHostProof(
+                            keys.authMacKey, pinKey, challenge
+                        )
+                        val authPlain = ControlJson.encodeObject(
+                            linkedMapOf("clientProofHex" to HostServer.toHex(clientProof))
+                        ).toByteArray(Charsets.UTF_8)
+                        val encryptedAuth = SessionCrypto.encrypt(authPlain, keys.wrapKey, transcript)
+                        val authPayload = ControlJson.encodeObject(
+                            linkedMapOf(
+                                "clientPubKeyHex" to clientPubKeyHex,
+                                "encAuthPayloadHex" to HostServer.toHex(encryptedAuth)
+                            )
+                        ).toByteArray(Charsets.UTF_8)
+                        enqueueFrame(
+                            Packet(PacketType.AUTH_RESPONSE, clientId, payload = authPayload).toByteArray()
+                        )
                     }
-                }
-                PacketType.JOIN_REJECT -> {
-                    val jsonStr = String(packet.payload, Charsets.UTF_8)
-                    val json = JSONObject(jsonStr)
-                    val reason = json.optString("reason", "Connection rejected")
-
-                    _connectionState.value = ConnectionState.Rejected(reason)
-                    isHandshakeFinished = true
-                    disconnect()
-                }
-                else -> {
-                    Log.w(TAG, "Unexpected packet during handshake: ${packet.type}")
+                    PacketType.JOIN_ACCEPT -> {
+                        if (pin.isNotEmpty() && expectedHostProof == null) {
+                            handshakeDone.set(true)
+                            closeSession(ConnectionState.Rejected("Host skipped required PIN authentication"))
+                            return
+                        }
+                        val json = ControlJson.parseObject(String(packet.payload, Charsets.UTF_8))
+                        val hostPubKeyHex = json["hostPubKeyHex"] ?: ""
+                        val encAcceptHex = json["encAcceptHex"] ?: ""
+                        if (hostPubKeyHex.isEmpty() || encAcceptHex.isEmpty()) {
+                            handshakeDone.set(true)
+                            closeSession(ConnectionState.Error("Malformed JOIN_ACCEPT from host"))
+                            return
+                        }
+                        val hostPubKeyBytes = HostServer.fromHex(hostPubKeyHex)
+                        val keys: KeyExchange.DerivedHandshakeKeys
+                        val transcript: ByteArray
+                        if (derivedKeys != null && handshakeTranscript != null) {
+                            keys = requireNotNull(derivedKeys)
+                            transcript = requireNotNull(handshakeTranscript)
+                        } else {
+                            val hostPubKey = KeyExchange.decodePublicKey(hostPubKeyBytes)
+                            val sharedSecret = KeyExchange.computeSharedSecret(clientKeyPair, hostPubKey)
+                            transcript = KeyExchange.buildTranscript(hostPubKeyBytes, clientPubKeyBytes)
+                            keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
+                        }
+                        val acceptJson = try {
+                            val encrypted = HostServer.fromHex(encAcceptHex)
+                            val plain = SessionCrypto.decrypt(encrypted, keys.wrapKey, transcript)
+                            ControlJson.parseObject(String(plain, Charsets.UTF_8))
+                        } catch (e: Exception) {
+                            handshakeDone.set(true)
+                            closeSession(ConnectionState.Error("Failed to decrypt session key"))
+                            return
+                        }
+                        val expectedProof = expectedHostProof
+                        if (expectedProof != null) {
+                            val hostProof = runCatching {
+                                HostServer.fromHex(acceptJson["hostProofHex"] ?: "")
+                            }.getOrDefault(ByteArray(0))
+                            if (!KeyExchange.constantTimeEquals(expectedProof, hostProof)) {
+                                handshakeDone.set(true)
+                                closeSession(ConnectionState.Rejected("Host authentication failed"))
+                                return
+                            }
+                        }
+                        val assignedId = acceptJson["assignedMemberId"] ?: ""
+                        val sessionKeyHex = acceptJson["sessionKeyHex"] ?: ""
+                        if (assignedId.isEmpty() || sessionKeyHex.isEmpty()) {
+                            handshakeDone.set(true)
+                            closeSession(ConnectionState.Error("Incomplete JOIN_ACCEPT payload"))
+                            return
+                        }
+                        assignedMemberId = assignedId
+                        sessionKey = HostServer.fromHex(sessionKeyHex)
+                        _connectionState.value = ConnectionState.Connected
+                        handshakeDone.set(true)
+                        scope.launch { readLoop(currentTransport) }
+                    }
+                    PacketType.JOIN_REJECT -> {
+                        val json = ControlJson.parseObject(String(packet.payload, Charsets.UTF_8))
+                        val reason = json["reason"].takeUnless { it.isNullOrEmpty() } ?: "Connection rejected"
+                        handshakeDone.set(true)
+                        closeSession(ConnectionState.Rejected(reason))
+                    }
+                    else -> Log.w(TAG, "Unexpected packet during handshake: ${packet.type}")
                 }
             }
+        } finally {
+            handshakeDone.set(true)
+            handshakeWatchdog.cancel()
         }
     }
 
-    private suspend fun readLoop() {
-        val currentSocket = socket ?: return
-        val inputStream = currentSocket.inputStream
+    private suspend fun readLoop(currentTransport: TransportSocket) {
+        val inputStream = currentTransport.inputStream
         try {
-            while (_connectionState.value == ConnectionState.Connected) {
-                val packet = Packet.readFromStream(inputStream)
+            while (_connectionState.value == ConnectionState.Connected && !closed.get()) {
+                val packet = Packet.readFromStream(inputStream, Packet.MAX_PAYLOAD_BYTES)
                 when (packet.type) {
                     PacketType.AUDIO -> {
+                        if (!replayWindow.checkAndMark(packet.senderId, packet.sequenceNumber)) {
+                            Log.w(TAG, "Dropping replayed audio packet seq=${packet.sequenceNumber} from ${packet.senderId}")
+                            continue
+                        }
                         _incomingAudioPackets.tryEmit(packet)
                     }
-                    PacketType.MEMBER_LIST -> {
-                        parseMemberList(packet.payload)
-                    }
-                    PacketType.LEAVE -> {
-                        disconnect()
-                    }
-                    else -> {
-                        Log.d(TAG, "Received packet: ${packet.type}")
-                    }
+                    PacketType.MEMBER_LIST -> parseMemberList(packet.payload)
+                    PacketType.LEAVE -> closeSession(ConnectionState.Disconnected)
+                    else -> Log.d(TAG, "Received packet: ${packet.type}")
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: IOException) {
             Log.d(TAG, "Read loop disconnected: ${e.message}")
             if (_connectionState.value == ConnectionState.Connected) {
-                _connectionState.value = ConnectionState.Disconnected
+                closeSession(ConnectionState.Disconnected)
+            }
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Malformed or unknown packet received: ${e.message}")
+            if (_connectionState.value == ConnectionState.Connected) {
+                closeSession(ConnectionState.Disconnected)
             }
         } finally {
-            disconnect()
+            if (!closed.get()) closeSession(null)
         }
     }
 
     private fun parseMemberList(payload: ByteArray) {
         try {
-            val jsonStr = String(payload, Charsets.UTF_8)
-            val jsonArray = JSONArray(jsonStr)
-            val list = mutableListOf<Member>()
-            for (i in 0 until jsonArray.length()) {
-                val obj = jsonArray.getJSONObject(i)
-                list.add(
-                    Member(
-                        id = obj.getString("id"),
-                        alias = obj.getString("alias"),
-                        bluetoothAddress = obj.optString("address", ""),
-                        isHost = obj.optBoolean("isHost", false),
-                        isMuted = obj.optBoolean("isMuted", false),
-                        isSpeaking = obj.optBoolean("isSpeaking", false)
-                    )
-                )
-            }
-            _members.value = list
+            _members.value = ControlJson.parseMemberList(String(payload, Charsets.UTF_8))
         } catch (e: Exception) {
             Log.e(TAG, "Error parsing member list", e)
         }
@@ -223,51 +315,73 @@ class ClientConnection(
     fun sendAudioPacket(rawAudioFrame: ByteArray) {
         if (_connectionState.value != ConnectionState.Connected) return
         val key = sessionKey ?: return
-        val encryptedPayload = SessionCrypto.encrypt(rawAudioFrame, key)
-
-        val audioPacket = Packet(
-            type = PacketType.AUDIO,
-            senderId = clientId,
-            sequenceNumber = sequenceNumber++,
-            payload = encryptedPayload
+        val sender = assignedMemberId ?: clientId
+        val seq = sequenceNumber.getAndIncrement()
+        val aad = SessionCrypto.buildAad(PacketType.AUDIO, sender, seq)
+        val encryptedPayload = SessionCrypto.encrypt(rawAudioFrame, key, aad)
+        sendPacket(
+            Packet(PacketType.AUDIO, sender, sequenceNumber = seq, payload = encryptedPayload)
         )
-
-        sendPacket(audioPacket)
     }
 
     fun sendPacket(packet: Packet) {
-        val currentSocket = socket ?: return
-        scope.launch {
-            try {
-                packet.writeToStream(currentSocket.outputStream)
-            } catch (e: Exception) {
-                Log.e(TAG, "Error sending packet: ${packet.type}", e)
-                disconnect()
-            }
-        }
+        if (closed.get() || transport == null) return
+        enqueueFrame(packet.toByteArray())
+    }
+
+    private fun enqueueFrame(frame: ByteArray): Boolean {
+        if (closed.get()) return false
+        return outboundChannel.trySend(frame).isSuccess
     }
 
     fun leave() {
-        val leavePacket = Packet(
-            type = PacketType.LEAVE,
-            senderId = clientId
-        )
-        sendPacket(leavePacket)
-        disconnect()
+        if (closed.get()) return
+        val sender = assignedMemberId ?: clientId
+        enqueueFrame(Packet(PacketType.LEAVE, sender).toByteArray())
+        outboundChannel.close()
+        scope.launch {
+            withTimeoutOrNull(500L) { writerJob?.join() }
+            closeSession(ConnectionState.Disconnected)
+        }
     }
 
     fun disconnect() {
-        _connectionState.value = ConnectionState.Disconnected
-        try {
-            socket?.close()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error closing client socket", e)
+        closeSession(ConnectionState.Disconnected)
+    }
+
+    private fun closeSession(nextState: ConnectionState?) {
+        if (closed.compareAndSet(false, true)) {
+            if (nextState != null) _connectionState.value = nextState
+            outboundChannel.close()
+            writerJob?.cancel()
+            replayWindow.clear()
+            try {
+                transport?.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing client socket", e)
+            }
+            transport = null
+            clientJob.cancel()
         }
-        socket = null
-        clientJob.cancel()
     }
 
     companion object {
         private const val TAG = "ClientConnection"
+        const val DEFAULT_HANDSHAKE_TIMEOUT_MS: Long = 10_000L
+
+        internal fun forTesting(
+            clientId: String,
+            clientAlias: String,
+            pin: String = "",
+            handshakeTimeoutMs: Long = DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            transportFactory: suspend () -> TransportSocket
+        ): ClientConnection = ClientConnection(
+            device = null,
+            clientId = clientId,
+            clientAlias = clientAlias,
+            pin = pin,
+            transportFactory = transportFactory,
+            handshakeTimeoutMs = handshakeTimeoutMs
+        )
     }
 }

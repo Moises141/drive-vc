@@ -56,8 +56,8 @@ class RoomAndMemberTest {
         )
 
         assertNotNull(decodedRoom)
-        // Decoded room name is truncated to max 11 bytes to guarantee it fits BLE 31-byte limit
-        assertEquals("Highway Con", decodedRoom!!.name)
+        // v2 Manufacturer Data without Classic MAC allows up to 15 bytes for room name
+        assertEquals("Highway Convoy", decodedRoom!!.name)
         assertTrue(decodedRoom.isLocked)
         assertEquals("AA:BB:CC:DD:EE:FF", decodedRoom.hostBluetoothAddress)
     }

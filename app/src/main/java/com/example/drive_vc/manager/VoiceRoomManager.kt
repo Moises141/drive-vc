@@ -178,6 +178,9 @@ class VoiceRoomManager(
         getOrCreateSessionScope().launch {
             server.members.collect { membersList ->
                 _uiState.value = _uiState.value.copy(members = membersList)
+                if (membersList.size > 1) {
+                    roomAdvertiser.updateRoom(newRoom.copy(members = membersList))
+                }
             }
         }
 
@@ -296,7 +299,8 @@ class VoiceRoomManager(
                     }
                     is ConnectionState.Disconnected -> {
                         if (_uiState.value.status == RoomSessionStatus.CONNECTED ||
-                            _uiState.value.status == RoomSessionStatus.CONNECTING
+                            _uiState.value.status == RoomSessionStatus.CONNECTING ||
+                            _uiState.value.status == RoomSessionStatus.AUTHENTICATING
                         ) {
                             _uiState.value = _uiState.value.copy(
                                 status = RoomSessionStatus.DISCONNECTED
@@ -406,11 +410,13 @@ class VoiceRoomManager(
             val currentState = _uiState.value
             if (currentState.pttState == PttState.TALKING) {
                 val key = server.sessionKey
-                val encryptedPayload = SessionCrypto.encrypt(rawAudioFrame, key)
+                val seq = sequenceNumber++
+                val aad = SessionCrypto.buildAad(PacketType.AUDIO, currentState.userId, seq)
+                val encryptedPayload = SessionCrypto.encrypt(rawAudioFrame, key, aad)
                 val packet = Packet(
                     type = PacketType.AUDIO,
                     senderId = currentState.userId,
-                    sequenceNumber = sequenceNumber++,
+                    sequenceNumber = seq,
                     payload = encryptedPayload
                 )
                 server.broadcastPacket(packet)
@@ -424,7 +430,8 @@ class VoiceRoomManager(
                 val currentState = _uiState.value
                 if (packet.senderId != currentState.userId) {
                     try {
-                        val decryptedFrame = SessionCrypto.decrypt(packet.payload, server.sessionKey)
+                        val aad = SessionCrypto.buildAad(packet.type, packet.senderId, packet.sequenceNumber)
+                        val decryptedFrame = SessionCrypto.decrypt(packet.payload, server.sessionKey, aad)
                         speaker.playAudioFrame(decryptedFrame)
                         markMemberSpeaking(packet.senderId)
                     } catch (e: Exception) {
@@ -448,11 +455,13 @@ class VoiceRoomManager(
         getOrCreateSessionScope().launch {
             client.incomingAudioPackets.collect { packet ->
                 val currentState = _uiState.value
-                if (packet.senderId != currentState.userId) {
+                val selfId = client.assignedMemberId ?: currentState.userId
+                if (packet.senderId != selfId) {
                     val key = client.sessionKey
                     if (key != null) {
                         try {
-                            val decryptedFrame = SessionCrypto.decrypt(packet.payload, key)
+                            val aad = SessionCrypto.buildAad(packet.type, packet.senderId, packet.sequenceNumber)
+                            val decryptedFrame = SessionCrypto.decrypt(packet.payload, key, aad)
                             speaker.playAudioFrame(decryptedFrame)
                             markMemberSpeaking(packet.senderId)
                         } catch (e: Exception) {
