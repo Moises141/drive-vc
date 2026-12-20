@@ -31,12 +31,13 @@ class RoomAdvertiser(
         onSuccess: (() -> Unit)? = null,
         onFailure: ((Int) -> Unit)? = null
     ) {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+        val adapter = bluetoothAdapter
+        if (adapter == null || !adapter.isEnabled) {
             onFailure?.invoke(AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED)
             return
         }
 
-        advertiser = bluetoothAdapter.bluetoothLeAdvertiser
+        advertiser = adapter.bluetoothLeAdvertiser
         if (advertiser == null) {
             onFailure?.invoke(AdvertiseCallback.ADVERTISE_FAILED_FEATURE_UNSUPPORTED)
             return
@@ -54,7 +55,7 @@ class RoomAdvertiser(
         val serviceUuid = ParcelUuid(DriveVcConstants.SERVICE_UUID)
         val classicMac = room.hostBluetoothAddress
             .takeIf { isValidClassicMac(it) }
-            ?: runCatching { bluetoothAdapter.address }.getOrNull()
+            ?: runCatching { adapter.address }.getOrNull()
                 ?.takeIf { isValidClassicMac(it) }
         val mfgPayload = encodeRoomData(room, classicMac = classicMac)
 
