@@ -1,22 +1,5 @@
 #!/bin/sh
 
-# Allow sandbox environments to skip Gradle unit-test setup when external
-# Maven services are unavailable. This is intentionally checked before Java
-# or Gradle is launched.
-if [ "${SKIP_UNIT_TESTS:-}" = "true" ] || [ "${SKIP_UNIT_TESTS:-}" = "1" ]; then
-    echo "SKIPPED: unit tests (SKIP_UNIT_TESTS is enabled)."
-    exit 0
-fi
-
-for gradle_arg in "$@"; do
-    case "$gradle_arg" in
-        -PskipUnitTests=true|-PskipUnitTests=1)
-            echo "SKIPPED: unit tests (-PskipUnitTests=true)."
-            exit 0
-            ;;
-    esac
-done
-
 #
 # Copyright © 2015 the original authors.
 #

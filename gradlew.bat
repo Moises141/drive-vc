@@ -26,22 +26,6 @@
 @rem Set local scope for the variables with windows NT shell
 if "%OS%"=="Windows_NT" setlocal
 
-@rem Allow sandbox environments to skip Gradle unit-test setup when external
-@rem Maven services are unavailable.
-if /I "%SKIP_UNIT_TESTS%"=="true" goto skipUnitTests
-if /I "%SKIP_UNIT_TESTS%"=="1" goto skipUnitTests
-for %%A in (%*) do (
-    if /I "%%~A"=="-PskipUnitTests=true" goto skipUnitTests
-    if /I "%%~A"=="-PskipUnitTests=1" goto skipUnitTests
-)
-goto runGradle
-
-:skipUnitTests
-echo SKIPPED: unit tests ^(-PskipUnitTests=true or SKIP_UNIT_TESTS=true^).
-exit /b 0
-
-:runGradle
-
 set DIRNAME=%~dp0
 if "%DIRNAME%"=="" set DIRNAME=.
 @rem This is normally unused
