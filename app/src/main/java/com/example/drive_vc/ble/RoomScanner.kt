@@ -23,7 +23,8 @@ data class DiscoveredRoom(
 )
 
 class RoomScanner(
-    private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null }
+    private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null },
+    private val staleTimeoutMs: Long = ROOM_STALE_TIMEOUT_MS
 ) {
 
     private var scanner: BluetoothLeScanner? = null
@@ -74,23 +75,24 @@ class RoomScanner(
                 if (result == null) return
 
                 val record = result.scanRecord ?: return
-                val serviceData = record.getServiceData(serviceUuid) ?: return
-                val deviceAddress = result.device?.address ?: ""
+                val payload = record.getManufacturerSpecificData(DriveVcConstants.MANUFACTURER_ID)
+                    ?: record.getServiceData(serviceUuid)
+                    ?: return
+                val bleAddress = result.device?.address ?: ""
 
                 val room = RoomAdvertiser.decodeRoomData(
-                    data = serviceData,
-                    deviceAddress = deviceAddress,
+                    data = payload,
+                    deviceAddress = bleAddress,
                     rssi = result.rssi
                 ) ?: return
 
-                val discovered = DiscoveredRoom(
+                // Prefer Classic MAC embedded in v2 advert for RFCOMM connections
+                val connectAddress = room.hostBluetoothAddress.ifEmpty { bleAddress }
+                val discovered = recordRoom(
                     room = room,
-                    deviceAddress = deviceAddress,
+                    deviceAddress = connectAddress,
                     rssi = result.rssi
                 )
-
-                _discoveredRoomsMap[deviceAddress] = discovered
-                _discoveredRooms.value = _discoveredRoomsMap.values.toList()
                 onRoomDiscovered?.invoke(discovered)
             }
 
@@ -113,6 +115,35 @@ class RoomScanner(
         }
     }
 
+    internal fun recordRoom(
+        room: Room,
+        deviceAddress: String,
+        rssi: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): DiscoveredRoom {
+        val key = room.id.ifEmpty { deviceAddress }
+        val discovered = DiscoveredRoom(
+            room = room,
+            deviceAddress = deviceAddress,
+            rssi = rssi,
+            lastSeenTimestamp = nowMs
+        )
+        _discoveredRoomsMap[key] = discovered
+        pruneStaleRooms(nowMs)
+        return discovered
+    }
+
+    fun pruneStaleRooms(nowMs: Long = System.currentTimeMillis()) {
+        val iterator = _discoveredRoomsMap.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (nowMs - entry.value.lastSeenTimestamp > staleTimeoutMs) {
+                iterator.remove()
+            }
+        }
+        _discoveredRooms.value = _discoveredRoomsMap.values.toList()
+    }
+
     @SuppressLint("MissingPermission")
     fun stopScan() {
         if (isScanning && scanner != null && scanCallback != null) {
@@ -133,5 +164,6 @@ class RoomScanner(
 
     companion object {
         private const val TAG = "RoomScanner"
+        const val ROOM_STALE_TIMEOUT_MS = 15_000L
     }
 }

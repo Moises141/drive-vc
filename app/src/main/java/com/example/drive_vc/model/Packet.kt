@@ -36,39 +36,48 @@ data class Packet(
     }
 
     fun toByteArray(): ByteArray {
-        val baos = ByteArrayOutputStream()
-        writeToStream(baos)
-        return baos.toByteArray()
-    }
-
-    fun writeToStream(outputStream: OutputStream) {
-        val dos = DataOutputStream(outputStream)
+        val senderIdBytes = senderId.toByteArray(Charsets.UTF_8)
+        val baos = ByteArrayOutputStream(17 + senderIdBytes.size + payload.size)
+        val dos = DataOutputStream(baos)
         dos.writeByte(MAGIC_0.toInt())
         dos.writeByte(MAGIC_1.toInt())
         dos.writeByte(type.code.toInt())
-        
-        val senderIdBytes = senderId.toByteArray(Charsets.UTF_8)
         dos.writeShort(senderIdBytes.size)
         dos.write(senderIdBytes)
-        
         dos.writeLong(sequenceNumber)
         dos.writeInt(payload.size)
         dos.write(payload)
         dos.flush()
+        return baos.toByteArray()
+    }
+
+    /**
+     * Serializes the entire packet to a single buffer before writing so a single
+     * write call hits the underlying stream instead of multiple small header writes.
+     */
+    fun writeToStream(outputStream: OutputStream) {
+        val frame = toByteArray()
+        outputStream.write(frame)
+        outputStream.flush()
     }
 
     companion object {
         const val MAGIC_0: Byte = 0x44 // 'D'
         const val MAGIC_1: Byte = 0x56 // 'V'
+        const val MAX_HANDSHAKE_PAYLOAD_BYTES: Int = 16 * 1024 // 16 KB pre-auth cap
+        const val MAX_PAYLOAD_BYTES: Int = 10 * 1024 * 1024 // 10 MB sanity cap
 
-        fun fromByteArray(bytes: ByteArray): Packet {
+        fun fromByteArray(bytes: ByteArray, maxPayloadBytes: Int = MAX_PAYLOAD_BYTES): Packet {
             val bais = ByteArrayInputStream(bytes)
-            return readFromStream(bais)
+            return readFromStream(bais, maxPayloadBytes)
         }
 
-        fun readFromStream(inputStream: InputStream): Packet {
+        fun readFromStream(
+            inputStream: InputStream,
+            maxPayloadBytes: Int = MAX_PAYLOAD_BYTES
+        ): Packet {
             val dis = DataInputStream(inputStream)
-            
+
             // Sync to magic bytes
             var b0 = dis.readByte()
             var b1 = dis.readByte()
@@ -87,7 +96,7 @@ data class Packet(
 
             val sequenceNumber = dis.readLong()
             val payloadLen = dis.readInt()
-            if (payloadLen < 0 || payloadLen > 10 * 1024 * 1024) { // 10MB safety sanity check
+            if (payloadLen < 0 || payloadLen > maxPayloadBytes) {
                 throw IllegalArgumentException("Invalid payload length: $payloadLen")
             }
             val payload = ByteArray(payloadLen)
