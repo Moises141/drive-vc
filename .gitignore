@@ -13,6 +13,3 @@
 .externalNativeBuild
 .cxx
 local.properties
-
-# Added: Kotlin compiler session data
-.kotlin/
