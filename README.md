@@ -137,6 +137,10 @@ com.example.drive_vc/
 # Run Unit Tests
 ./gradlew :app:testDebugUnitTest
 
+# Skip unit tests in environments where Google Maven or Android SDK services
+# are unavailable (the wrapper exits successfully without starting Gradle):
+./gradlew :app:testDebugUnitTest -PskipUnitTests=true
+
 # Assemble Debug APK
 ./gradlew :app:assembleDebug
 ```
