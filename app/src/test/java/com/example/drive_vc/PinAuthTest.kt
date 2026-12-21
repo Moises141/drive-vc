@@ -97,4 +97,59 @@ class PinAuthTest {
         result = PinAuth.authenticate(clientId, correctPin, salt, challenge, correctHmac, timeAfterBlock)
         assertTrue(result is PinAuth.AuthResult.Success)
     }
+
+    @Test
+    fun testRecordFailureResetsAfterBlockExpiryAndDoesNotExtendActiveBlock() {
+        val clientId = "client-expiry"
+        val start = 10_000L
+
+        assertFalse(PinAuth.recordFailure(clientId, start))
+        assertFalse(PinAuth.recordFailure(clientId, start))
+        assertTrue(PinAuth.recordFailure(clientId, start))
+
+        val initialRemaining = PinAuth.getRemainingBlockTimeMs(clientId, start)
+        assertEquals(PinAuth.BLOCK_DURATION_MS, initialRemaining)
+
+        // Failure while already blocked should not extend the block deadline
+        val laterWhileBlocked = start + 60_000L
+        assertTrue(PinAuth.recordFailure(clientId, laterWhileBlocked))
+        assertEquals(
+            PinAuth.BLOCK_DURATION_MS - 60_000L,
+            PinAuth.getRemainingBlockTimeMs(clientId, laterWhileBlocked)
+        )
+
+        // Failure after block expires should reset count instead of immediately re-blocking
+        val afterExpiry = start + PinAuth.BLOCK_DURATION_MS + 1L
+        assertFalse(PinAuth.recordFailure(clientId, afterExpiry))
+        assertFalse(PinAuth.isBlocked(clientId, afterExpiry))
+    }
+
+    @Test
+    fun testConcurrentRateLimitingIsThreadSafe() {
+        val clientId = "client-concurrent"
+        val now = 5_000L
+        val threadCount = 8
+        val failuresPerThread = 50
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(threadCount)
+        try {
+            val futures = (0 until threadCount).map {
+                executor.submit {
+                    latch.await()
+                    repeat(failuresPerThread) {
+                        PinAuth.recordFailure(clientId, now)
+                        PinAuth.isBlocked(clientId, now)
+                        PinAuth.getRemainingBlockTimeMs(clientId, now)
+                    }
+                }
+            }
+            latch.countDown()
+            futures.forEach { it.get() }
+        } finally {
+            executor.shutdownNow()
+        }
+
+        assertTrue(PinAuth.isBlocked(clientId, now))
+        assertEquals(PinAuth.BLOCK_DURATION_MS, PinAuth.getRemainingBlockTimeMs(clientId, now))
+    }
 }

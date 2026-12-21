@@ -43,9 +43,15 @@ object PinAuth {
         iterations: Int = DEFAULT_ITERATIONS,
         keyLengthBits: Int = DEFAULT_KEY_LENGTH_BITS
     ): ByteArray {
-        val spec = PBEKeySpec(pin.toCharArray(), salt, iterations, keyLengthBits)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        return factory.generateSecret(spec).encoded
+        val pinChars = pin.toCharArray()
+        val spec = PBEKeySpec(pinChars, salt, iterations, keyLengthBits)
+        return try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            pinChars.fill('\u0000')
+        }
     }
 
     fun computeHmac(key: ByteArray, challenge: ByteArray): ByteArray {
@@ -64,31 +70,44 @@ object PinAuth {
 
     fun isBlocked(clientId: String, currentTimeMs: Long = System.currentTimeMillis()): Boolean {
         val info = attemptMap[clientId] ?: return false
-        if (info.blockedUntilMs > currentTimeMs) {
-            return true
+        synchronized(info) {
+            if (info.blockedUntilMs > currentTimeMs) {
+                return true
+            }
+            // Block expired, clear blockedUntilMs
+            if (info.blockedUntilMs != 0L) {
+                info.blockedUntilMs = 0L
+                info.failedAttempts = 0
+            }
+            return false
         }
-        // Block expired, clear blockedUntilMs
-        if (info.blockedUntilMs != 0L && currentTimeMs >= info.blockedUntilMs) {
-            info.blockedUntilMs = 0L
-            info.failedAttempts = 0
-        }
-        return false
     }
 
     fun getRemainingBlockTimeMs(clientId: String, currentTimeMs: Long = System.currentTimeMillis()): Long {
         val info = attemptMap[clientId] ?: return 0L
-        val remaining = info.blockedUntilMs - currentTimeMs
-        return if (remaining > 0) remaining else 0L
+        synchronized(info) {
+            val remaining = info.blockedUntilMs - currentTimeMs
+            return if (remaining > 0) remaining else 0L
+        }
     }
 
     fun recordFailure(clientId: String, currentTimeMs: Long = System.currentTimeMillis()): Boolean {
         val info = attemptMap.computeIfAbsent(clientId) { ClientAttemptInfo() }
-        info.failedAttempts++
-        if (info.failedAttempts >= MAX_FAILED_ATTEMPTS) {
-            info.blockedUntilMs = currentTimeMs + BLOCK_DURATION_MS
-            return true // Client is now blocked
+        synchronized(info) {
+            if (info.blockedUntilMs > currentTimeMs) {
+                return true
+            }
+            if (info.blockedUntilMs != 0L) {
+                info.blockedUntilMs = 0L
+                info.failedAttempts = 0
+            }
+            info.failedAttempts++
+            if (info.failedAttempts >= MAX_FAILED_ATTEMPTS) {
+                info.blockedUntilMs = currentTimeMs + BLOCK_DURATION_MS
+                return true // Client is now blocked
+            }
+            return false
         }
-        return false
     }
 
     fun recordSuccess(clientId: String) {
@@ -128,12 +147,22 @@ object PinAuth {
             recordSuccess(clientId)
             AuthResult.Success
         } else {
-            val isNowBlocked = recordFailure(clientId, currentTimeMs)
-            if (isNowBlocked) {
-                AuthResult.Blocked(getRemainingBlockTimeMs(clientId, currentTimeMs))
-            } else {
-                val attemptsLeft = MAX_FAILED_ATTEMPTS - (attemptMap[clientId]?.failedAttempts ?: 0)
-                AuthResult.Failed(attemptsLeft)
+            val info = attemptMap.computeIfAbsent(clientId) { ClientAttemptInfo() }
+            synchronized(info) {
+                if (info.blockedUntilMs > currentTimeMs) {
+                    return@synchronized AuthResult.Blocked(info.blockedUntilMs - currentTimeMs)
+                }
+                if (info.blockedUntilMs != 0L) {
+                    info.blockedUntilMs = 0L
+                    info.failedAttempts = 0
+                }
+                info.failedAttempts++
+                if (info.failedAttempts >= MAX_FAILED_ATTEMPTS) {
+                    info.blockedUntilMs = currentTimeMs + BLOCK_DURATION_MS
+                    AuthResult.Blocked(BLOCK_DURATION_MS)
+                } else {
+                    AuthResult.Failed(MAX_FAILED_ATTEMPTS - info.failedAttempts)
+                }
             }
         }
     }

@@ -15,8 +15,11 @@ class MicCapture(
     private val codec: AudioCodec = OpusAudioCodec()
 ) {
 
+    @Volatile
     private var audioRecord: AudioRecord? = null
+    @Volatile
     private var isRecording = false
+    @Volatile
     private var isMuted = false
 
     private val captureJob = Job()
@@ -37,7 +40,7 @@ class MicCapture(
         val bufferSize = maxOf(minBufferSize, frameSizeSamples * 2 * 4)
 
         try {
-            audioRecord = AudioRecord(
+            val record = AudioRecord(
                 MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 sampleRate,
                 channelConfig,
@@ -45,24 +48,35 @@ class MicCapture(
                 bufferSize
             )
 
-            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
                 Log.e(TAG, "AudioRecord failed to initialize")
+                try {
+                    record.release()
+                } catch (e: Exception) {
+                    Log.e(TAG, "Error releasing failed AudioRecord", e)
+                }
+                audioRecord = null
                 return
             }
 
-            audioRecord?.startRecording()
+            audioRecord = record
+            record.startRecording()
             isRecording = true
             Log.d(TAG, "MicCapture started recording audio (16kHz 20ms frames)")
 
             scope.launch {
                 val pcmBuffer = ShortArray(frameSizeSamples)
-                val silenceBuffer = ShortArray(frameSizeSamples)
 
-                while (isRecording) {
-                    val readSamples = audioRecord?.read(pcmBuffer, 0, frameSizeSamples) ?: -1
+                while (isRecording && audioRecord === record) {
+                    val readSamples = record.read(pcmBuffer, 0, frameSizeSamples)
                     if (readSamples > 0) {
-                        val frameToEncode = if (isMuted) silenceBuffer else pcmBuffer
-                        val encodedFrame = codec.encode(frameToEncode)
+                        // Continue draining AudioRecord while muted, but skip encoding/sending silence
+                        if (isMuted) continue
+
+                        if (readSamples < frameSizeSamples) {
+                            pcmBuffer.fill(0, readSamples, frameSizeSamples)
+                        }
+                        val encodedFrame = codec.encode(pcmBuffer)
                         onAudioCaptured?.invoke(encodedFrame)
                     }
                 }
@@ -79,13 +93,19 @@ class MicCapture(
 
     fun stopRecording() {
         isRecording = false
+        val record = audioRecord
+        audioRecord = null
         try {
-            audioRecord?.stop()
-            audioRecord?.release()
+            record?.stop()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping AudioRecord", e)
+        } finally {
+            try {
+                record?.release()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing AudioRecord", e)
+            }
         }
-        audioRecord = null
     }
 
     companion object {

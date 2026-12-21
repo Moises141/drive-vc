@@ -11,7 +11,9 @@ class Speaker(
     private val codec: AudioCodec = OpusAudioCodec()
 ) {
 
+    @Volatile
     private var audioTrack: AudioTrack? = null
+    @Volatile
     private var isPlaying = false
 
     fun start() {
@@ -37,7 +39,7 @@ class Speaker(
             val format = formatBuilder.build()
 
             if (audioAttributes != null && format != null) {
-                audioTrack = AudioTrack(
+                val track = AudioTrack(
                     audioAttributes,
                     format,
                     bufferSize,
@@ -45,7 +47,19 @@ class Speaker(
                     AudioManager.AUDIO_SESSION_ID_GENERATE
                 )
 
-                audioTrack?.play()
+                if (track.state != AudioTrack.STATE_INITIALIZED) {
+                    Log.e(TAG, "AudioTrack failed to initialize")
+                    try {
+                        track.release()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error releasing failed AudioTrack", e)
+                    }
+                    audioTrack = null
+                    return
+                }
+
+                audioTrack = track
+                track.play()
                 isPlaying = true
                 Log.d(TAG, "Speaker started playing audio track")
             }
@@ -59,10 +73,12 @@ class Speaker(
         if (!isPlaying || audioTrack == null) {
             start()
         }
+        val track = audioTrack ?: return
+        if (!isPlaying) return
         try {
             val pcmShorts = codec.decode(encodedData)
             if (pcmShorts.isNotEmpty()) {
-                audioTrack?.write(pcmShorts, 0, pcmShorts.size)
+                track.write(pcmShorts, 0, pcmShorts.size)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error playing audio frame", e)
@@ -73,9 +89,11 @@ class Speaker(
         if (!isPlaying || audioTrack == null) {
             start()
         }
+        val track = audioTrack ?: return
+        if (!isPlaying) return
         try {
             if (pcmShorts.isNotEmpty()) {
-                audioTrack?.write(pcmShorts, 0, pcmShorts.size)
+                track.write(pcmShorts, 0, pcmShorts.size)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error playing pcm frame", e)
@@ -93,13 +111,19 @@ class Speaker(
 
     fun stop() {
         isPlaying = false
+        val track = audioTrack
+        audioTrack = null
         try {
-            audioTrack?.stop()
-            audioTrack?.release()
+            track?.stop()
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping AudioTrack", e)
+        } finally {
+            try {
+                track?.release()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error releasing AudioTrack", e)
+            }
         }
-        audioTrack = null
     }
 
     companion object {
