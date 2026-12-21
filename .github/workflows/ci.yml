@@ -25,10 +25,10 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: Install Android SDK Platform 37
+      - name: Install Android SDK Platform 36
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "platforms;android-37"
+          sdkmanager "platform-tools" "platforms;android-36"
 
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
