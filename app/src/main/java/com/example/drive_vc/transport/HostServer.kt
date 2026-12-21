@@ -19,7 +19,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,9 +71,18 @@ class HostServer(
         isRunning = true
         scope.launch {
             try {
-                serverSocket = bluetoothAdapter.listenUsingInsecureRfcommWithServiceRecord(
+                val listeningSocket = bluetoothAdapter.listenUsingInsecureRfcommWithServiceRecord(
                     "Drive_VC_Audio", DriveVcConstants.RFCOMM_UUID
                 )
+                if (!isRunning) {
+                    try {
+                        listeningSocket.close()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error closing server socket after stop", e)
+                    }
+                    return@launch
+                }
+                serverSocket = listeningSocket
                 Log.d(TAG, "HostServer listening on RFCOMM...")
                 while (isRunning) {
                     val socket = try {
@@ -115,12 +123,15 @@ class HostServer(
         connectedClients.clear()
         replayWindow.clear()
         serverJob.cancel()
+        // Zero sessionKey only after all HostServer coroutines finish so in-flight frames
+        // do not encrypt/decrypt with a wiped key.
+        serverJob.invokeOnCompletion { sessionKey.fill(0) }
     }
 
     fun broadcastPacket(packet: Packet, excludeClientId: String? = null) {
         val frame = packet.toByteArray()
         connectedClients.forEach { (memberId, handler) ->
-            if (memberId != excludeClientId) handler.enqueueFrame(frame)
+            if (memberId != excludeClientId) handler.enqueueFrame(packet.type, frame)
         }
     }
 
@@ -141,25 +152,21 @@ class HostServer(
         private var pendingAuth: PendingAuth? = null
         private val closed = AtomicBoolean(false)
         private val rateLimitKey = transport.remoteAddress.takeIf { it.isNotBlank() } ?: "peer_unknown"
-        private val outboundChannel = Channel<ByteArray>(Channel.UNLIMITED)
+        private val outboundQueue = OutboundQueue(TAG)
         private val writerJob: Job = scope.launch {
             try {
-                val out = transport.outputStream
-                for (frame in outboundChannel) {
-                    out.write(frame)
-                    out.flush()
-                }
+                outboundQueue.drainTo(transport.outputStream)
             } catch (e: Exception) {
                 Log.e(TAG, "Error writing packet to member $assignedMemberId", e)
                 close()
             }
         }
 
-        fun enqueueFrame(frame: ByteArray): Boolean =
-            !closed.get() && outboundChannel.trySend(frame).isSuccess
+        fun enqueueFrame(type: PacketType, frame: ByteArray): Boolean =
+            !closed.get() && outboundQueue.enqueue(type, frame)
 
         fun sendPacket(packet: Packet) {
-            enqueueFrame(packet.toByteArray())
+            enqueueFrame(packet.type, packet.toByteArray())
         }
 
         suspend fun runHandler() {
@@ -233,7 +240,7 @@ class HostServer(
                     val hostPublicBytes = KeyExchange.encodePublicKey(hostKeyPair.public)
                     val salt = PinAuth.generateSalt()
                     val challenge = PinAuth.generateChallenge()
-                    pendingAuth = PendingAuth(hostKeyPair, hostPublicBytes, salt, challenge)
+                    pendingAuth = PendingAuth(hostKeyPair, hostPublicBytes, clientPubKeyBytes, salt, challenge)
                     val payload = ControlJson.encodeObject(
                         linkedMapOf(
                             "hostPubKeyHex" to toHex(hostPublicBytes),
@@ -248,7 +255,13 @@ class HostServer(
                     val shared = KeyExchange.computeSharedSecret(hostKeyPair, clientPublicKey)
                     val transcript = KeyExchange.buildTranscript(hostPublicBytes, clientPubKeyBytes)
                     val keys = KeyExchange.deriveHandshakeKeys(shared, transcript)
-                    acceptClient(hostPublicBytes, keys.wrapKey, transcript, null)
+                    try {
+                        acceptClient(hostPublicBytes, keys.wrapKey, transcript, null)
+                    } finally {
+                        shared.fill(0)
+                        keys.wrapKey.fill(0)
+                        keys.authMacKey.fill(0)
+                    }
                 }
                 return
             }
@@ -271,6 +284,10 @@ class HostServer(
                 sendReject("Invalid ECDH public key")
                 return
             }
+            if (!KeyExchange.constantTimeEquals(pending.clientPubKeyBytes, clientPubBytes)) {
+                sendReject("Client public key mismatch")
+                return
+            }
             val encryptedAuth = try {
                 fromHex(json["encAuthPayloadHex"] ?: "")
             } catch (e: Exception) {
@@ -283,38 +300,51 @@ class HostServer(
                 sendReject("Invalid ECDH public key")
                 return
             }
-            val shared = KeyExchange.computeSharedSecret(pending.hostKeyPair, clientPublicKey)
-            val transcript = KeyExchange.buildTranscript(
-                pending.hostPubKeyBytes, clientPubBytes, pending.salt, pending.challenge
-            )
-            val keys = KeyExchange.deriveHandshakeKeys(shared, transcript)
-            val auth = try {
-                val plain = SessionCrypto.decrypt(encryptedAuth, keys.wrapKey, transcript)
-                ControlJson.parseObject(String(plain, Charsets.UTF_8))
-            } catch (e: Exception) {
-                sendReject("Failed to decrypt auth response")
-                return
-            }
-            val clientProof = try {
-                fromHex(auth["clientProofHex"] ?: "")
-            } catch (e: Exception) {
-                ByteArray(0)
-            }
-            val pinKey = PinAuth.deriveKey(roomPin, pending.salt)
-            val expectedProof = KeyExchange.computeClientProof(keys.authMacKey, pinKey, pending.challenge)
-            if (!KeyExchange.constantTimeEquals(expectedProof, clientProof)) {
-                val blocked = PinAuth.recordFailure(rateLimitKey)
-                if (blocked) {
-                    val mins = (PinAuth.getRemainingBlockTimeMs(rateLimitKey) / 1000) / 60
-                    sendReject("Too many failed attempts. Blocked for $mins minute(s).")
-                } else {
-                    sendReject("Invalid PIN. Please try again.")
+            var shared: ByteArray? = null
+            var keys: KeyExchange.DerivedHandshakeKeys? = null
+            var pinKey: ByteArray? = null
+            try {
+                val computedShared = KeyExchange.computeSharedSecret(pending.hostKeyPair, clientPublicKey)
+                shared = computedShared
+                val transcript = KeyExchange.buildTranscript(
+                    pending.hostPubKeyBytes, clientPubBytes, pending.salt, pending.challenge
+                )
+                val derivedKeys = KeyExchange.deriveHandshakeKeys(computedShared, transcript)
+                keys = derivedKeys
+                val auth = try {
+                    val plain = SessionCrypto.decrypt(encryptedAuth, derivedKeys.wrapKey, transcript)
+                    ControlJson.parseObject(String(plain, Charsets.UTF_8))
+                } catch (e: Exception) {
+                    sendReject("Failed to decrypt auth response")
+                    return
                 }
-                return
+                val clientProof = try {
+                    fromHex(auth["clientProofHex"] ?: "")
+                } catch (e: Exception) {
+                    ByteArray(0)
+                }
+                val derivedPinKey = PinAuth.deriveKey(roomPin, pending.salt)
+                pinKey = derivedPinKey
+                val expectedProof = KeyExchange.computeClientProof(derivedKeys.authMacKey, derivedPinKey, pending.challenge)
+                if (!KeyExchange.constantTimeEquals(expectedProof, clientProof)) {
+                    val blocked = PinAuth.recordFailure(rateLimitKey)
+                    if (blocked) {
+                        val mins = (PinAuth.getRemainingBlockTimeMs(rateLimitKey) / 1000) / 60
+                        sendReject("Too many failed attempts. Blocked for $mins minute(s).")
+                    } else {
+                        sendReject("Invalid PIN. Please try again.")
+                    }
+                    return
+                }
+                PinAuth.recordSuccess(rateLimitKey)
+                val hostProof = KeyExchange.computeHostProof(derivedKeys.authMacKey, derivedPinKey, pending.challenge)
+                acceptClient(pending.hostPubKeyBytes, derivedKeys.wrapKey, transcript, toHex(hostProof))
+            } finally {
+                shared?.fill(0)
+                pinKey?.fill(0)
+                keys?.wrapKey?.fill(0)
+                keys?.authMacKey?.fill(0)
             }
-            PinAuth.recordSuccess(rateLimitKey)
-            val hostProof = KeyExchange.computeHostProof(keys.authMacKey, pinKey, pending.challenge)
-            acceptClient(pending.hostPubKeyBytes, keys.wrapKey, transcript, toHex(hostProof))
         }
 
         private suspend fun acceptClient(
@@ -329,7 +359,6 @@ class HostServer(
                     false
                 } else {
                     assignedMemberId = newId
-                    connectedClients[newId] = this
                     _members.update { it + Member(id = newId, alias = clientAlias, bluetoothAddress = "", isHost = false) }
                     isHandshakeDone = true
                     true
@@ -356,14 +385,28 @@ class HostServer(
                     "encAcceptHex" to toHex(encryptedAccept)
                 )
             ).toByteArray(Charsets.UTF_8)
+            // Enqueue JOIN_ACCEPT before registering in connectedClients so concurrent
+            // MEMBER_LIST/AUDIO broadcasts can never race ahead of JOIN_ACCEPT.
             sendPacket(Packet(PacketType.JOIN_ACCEPT, room.hostId, payload = payload))
-            updateAndBroadcastMemberList()
+
+            val registered = synchronized(membershipLock) {
+                if (!closed.get() && isRunning) {
+                    connectedClients[newId] = this
+                    true
+                } else {
+                    _members.update { it.filterNot { member -> member.id == newId } }
+                    false
+                }
+            }
+            if (registered) {
+                updateAndBroadcastMemberList()
+            }
         }
 
         private suspend fun sendReject(reason: String) {
             val payload = ControlJson.encodeObject(linkedMapOf("reason" to reason)).toByteArray(Charsets.UTF_8)
-            enqueueFrame(Packet(PacketType.JOIN_REJECT, room.hostId, payload = payload).toByteArray())
-            outboundChannel.close()
+            enqueueFrame(PacketType.JOIN_REJECT, Packet(PacketType.JOIN_REJECT, room.hostId, payload = payload).toByteArray())
+            outboundQueue.closeForFlush()
             withTimeoutOrNull(1_000L) { writerJob.join() }
             close()
         }
@@ -393,11 +436,15 @@ class HostServer(
             pendingAuth = null
             if (isHandshakeDone && assignedMemberId.isNotEmpty()) {
                 val removed = synchronized(membershipLock) {
-                    if (connectedClients.remove(assignedMemberId, this)) {
+                    val removedClient = connectedClients.remove(assignedMemberId, this)
+                    val hadMember = _members.value.any { it.id == assignedMemberId }
+                    if (removedClient || hadMember) {
                         replayWindow.removeSender(assignedMemberId)
                         _members.update { it.filterNot { member -> member.id == assignedMemberId } }
-                        true
-                    } else false
+                        removedClient
+                    } else {
+                        false
+                    }
                 }
                 if (removed) updateAndBroadcastMemberList()
             }
@@ -406,7 +453,7 @@ class HostServer(
 
         fun close() {
             if (closed.compareAndSet(false, true)) {
-                outboundChannel.close()
+                outboundQueue.closeImmediately()
                 writerJob.cancel()
                 try {
                     transport.close()
@@ -420,6 +467,7 @@ class HostServer(
     private data class PendingAuth(
         val hostKeyPair: KeyPair,
         val hostPubKeyBytes: ByteArray,
+        val clientPubKeyBytes: ByteArray,
         val salt: ByteArray,
         val challenge: ByteArray
     )

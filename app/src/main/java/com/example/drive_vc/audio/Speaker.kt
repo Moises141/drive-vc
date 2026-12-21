@@ -70,9 +70,6 @@ class Speaker(
     }
 
     fun playAudioFrame(encodedData: ByteArray) {
-        if (!isPlaying || audioTrack == null) {
-            start()
-        }
         val track = audioTrack ?: return
         if (!isPlaying) return
         try {
@@ -86,9 +83,6 @@ class Speaker(
     }
 
     fun playPcmFrame(pcmShorts: ShortArray) {
-        if (!isPlaying || audioTrack == null) {
-            start()
-        }
         val track = audioTrack ?: return
         if (!isPlaying) return
         try {

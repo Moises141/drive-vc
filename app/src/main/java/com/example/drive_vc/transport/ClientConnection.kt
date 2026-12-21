@@ -16,7 +16,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +60,7 @@ class ClientConnection private constructor(
     private val scope = CoroutineScope(Dispatchers.IO + clientJob)
     private val closed = AtomicBoolean(false)
     private val replayWindow = ReplayWindow()
-    private val outboundChannel = Channel<ByteArray>(capacity = Channel.UNLIMITED)
+    private val outboundQueue = OutboundQueue(TAG)
     private var writerJob: Job? = null
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
@@ -118,11 +117,7 @@ class ClientConnection private constructor(
     private fun startWriter(currentTransport: TransportSocket) {
         writerJob = scope.launch {
             try {
-                val out = currentTransport.outputStream
-                for (frame in outboundChannel) {
-                    out.write(frame)
-                    out.flush()
-                }
+                outboundQueue.drainTo(currentTransport.outputStream)
             } catch (e: Exception) {
                 Log.e(TAG, "Error writing packet on client connection", e)
                 if (!closed.get()) closeSession(ConnectionState.Disconnected)
@@ -137,6 +132,7 @@ class ClientConnection private constructor(
         val clientPubKeyHex = HostServer.toHex(clientPubKeyBytes)
         var derivedKeys: KeyExchange.DerivedHandshakeKeys? = null
         var handshakeTranscript: ByteArray? = null
+        var expectedHostPubKeyBytes: ByteArray? = null
         var expectedHostProof: ByteArray? = null
 
         val joinPayload = ControlJson.encodeObject(
@@ -146,6 +142,7 @@ class ClientConnection private constructor(
             )
         ).toByteArray(Charsets.UTF_8)
         enqueueFrame(
+            PacketType.JOIN_REQUEST,
             Packet(PacketType.JOIN_REQUEST, clientId, payload = joinPayload).toByteArray()
         )
 
@@ -168,32 +165,46 @@ class ClientConnection private constructor(
                         val challenge = HostServer.fromHex(json["challenge"] ?: "")
                         val hostPubKey = KeyExchange.decodePublicKey(hostPubKeyBytes)
                         val sharedSecret = KeyExchange.computeSharedSecret(clientKeyPair, hostPubKey)
-                        val transcript = KeyExchange.buildTranscript(
-                            hostPubKeyBytes, clientPubKeyBytes, salt, challenge
-                        )
-                        val keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
-                        derivedKeys = keys
-                        handshakeTranscript = transcript
-                        val pinKey = PinAuth.deriveKey(pin, salt)
-                        val clientProof = KeyExchange.computeClientProof(
-                            keys.authMacKey, pinKey, challenge
-                        )
-                        expectedHostProof = KeyExchange.computeHostProof(
-                            keys.authMacKey, pinKey, challenge
-                        )
-                        val authPlain = ControlJson.encodeObject(
-                            linkedMapOf("clientProofHex" to HostServer.toHex(clientProof))
-                        ).toByteArray(Charsets.UTF_8)
-                        val encryptedAuth = SessionCrypto.encrypt(authPlain, keys.wrapKey, transcript)
-                        val authPayload = ControlJson.encodeObject(
-                            linkedMapOf(
-                                "clientPubKeyHex" to clientPubKeyHex,
-                                "encAuthPayloadHex" to HostServer.toHex(encryptedAuth)
+                        var pinKey: ByteArray? = null
+                        try {
+                            val transcript = KeyExchange.buildTranscript(
+                                hostPubKeyBytes, clientPubKeyBytes, salt, challenge
                             )
-                        ).toByteArray(Charsets.UTF_8)
-                        enqueueFrame(
-                            Packet(PacketType.AUTH_RESPONSE, clientId, payload = authPayload).toByteArray()
-                        )
+                            derivedKeys?.let { old ->
+                                old.wrapKey.fill(0)
+                                old.authMacKey.fill(0)
+                            }
+                            expectedHostProof?.fill(0)
+                            val keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
+                            derivedKeys = keys
+                            handshakeTranscript = transcript
+                            expectedHostPubKeyBytes = hostPubKeyBytes
+                            val derivedPinKey = PinAuth.deriveKey(pin, salt)
+                            pinKey = derivedPinKey
+                            val clientProof = KeyExchange.computeClientProof(
+                                keys.authMacKey, derivedPinKey, challenge
+                            )
+                            expectedHostProof = KeyExchange.computeHostProof(
+                                keys.authMacKey, derivedPinKey, challenge
+                            )
+                            val authPlain = ControlJson.encodeObject(
+                                linkedMapOf("clientProofHex" to HostServer.toHex(clientProof))
+                            ).toByteArray(Charsets.UTF_8)
+                            val encryptedAuth = SessionCrypto.encrypt(authPlain, keys.wrapKey, transcript)
+                            val authPayload = ControlJson.encodeObject(
+                                linkedMapOf(
+                                    "clientPubKeyHex" to clientPubKeyHex,
+                                    "encAuthPayloadHex" to HostServer.toHex(encryptedAuth)
+                                )
+                            ).toByteArray(Charsets.UTF_8)
+                            enqueueFrame(
+                                PacketType.AUTH_RESPONSE,
+                                Packet(PacketType.AUTH_RESPONSE, clientId, payload = authPayload).toByteArray()
+                            )
+                        } finally {
+                            sharedSecret.fill(0)
+                            pinKey?.fill(0)
+                        }
                     }
                     PacketType.JOIN_ACCEPT -> {
                         if (pin.isNotEmpty() && expectedHostProof == null) {
@@ -210,49 +221,67 @@ class ClientConnection private constructor(
                             return
                         }
                         val hostPubKeyBytes = HostServer.fromHex(hostPubKeyHex)
+                        val challengeHostPubKey = expectedHostPubKeyBytes
+                        if (challengeHostPubKey != null &&
+                            !KeyExchange.constantTimeEquals(challengeHostPubKey, hostPubKeyBytes)
+                        ) {
+                            handshakeDone.set(true)
+                            closeSession(ConnectionState.Rejected("Host public key mismatch"))
+                            return
+                        }
                         val keys: KeyExchange.DerivedHandshakeKeys
                         val transcript: ByteArray
-                        if (derivedKeys != null && handshakeTranscript != null) {
-                            keys = requireNotNull(derivedKeys)
-                            transcript = requireNotNull(handshakeTranscript)
-                        } else {
-                            val hostPubKey = KeyExchange.decodePublicKey(hostPubKeyBytes)
-                            val sharedSecret = KeyExchange.computeSharedSecret(clientKeyPair, hostPubKey)
-                            transcript = KeyExchange.buildTranscript(hostPubKeyBytes, clientPubKeyBytes)
-                            keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
-                        }
-                        val acceptJson = try {
-                            val encrypted = HostServer.fromHex(encAcceptHex)
-                            val plain = SessionCrypto.decrypt(encrypted, keys.wrapKey, transcript)
-                            ControlJson.parseObject(String(plain, Charsets.UTF_8))
-                        } catch (e: Exception) {
-                            handshakeDone.set(true)
-                            closeSession(ConnectionState.Error("Failed to decrypt session key"))
-                            return
-                        }
-                        val expectedProof = expectedHostProof
-                        if (expectedProof != null) {
-                            val hostProof = runCatching {
-                                HostServer.fromHex(acceptJson["hostProofHex"] ?: "")
-                            }.getOrDefault(ByteArray(0))
-                            if (!KeyExchange.constantTimeEquals(expectedProof, hostProof)) {
+                        var unlockedSharedSecret: ByteArray? = null
+                        var unlockedKeysToClear: KeyExchange.DerivedHandshakeKeys? = null
+                        try {
+                            if (derivedKeys != null && handshakeTranscript != null) {
+                                keys = derivedKeys
+                                transcript = handshakeTranscript
+                            } else {
+                                val hostPubKey = KeyExchange.decodePublicKey(hostPubKeyBytes)
+                                val sharedSecret = KeyExchange.computeSharedSecret(clientKeyPair, hostPubKey)
+                                unlockedSharedSecret = sharedSecret
+                                transcript = KeyExchange.buildTranscript(hostPubKeyBytes, clientPubKeyBytes)
+                                keys = KeyExchange.deriveHandshakeKeys(sharedSecret, transcript)
+                                unlockedKeysToClear = keys
+                            }
+                            val acceptJson = try {
+                                val encrypted = HostServer.fromHex(encAcceptHex)
+                                val plain = SessionCrypto.decrypt(encrypted, keys.wrapKey, transcript)
+                                ControlJson.parseObject(String(plain, Charsets.UTF_8))
+                            } catch (_: Exception) {
                                 handshakeDone.set(true)
-                                closeSession(ConnectionState.Rejected("Host authentication failed"))
+                                closeSession(ConnectionState.Error("Failed to decrypt session key"))
                                 return
                             }
-                        }
-                        val assignedId = acceptJson["assignedMemberId"] ?: ""
-                        val sessionKeyHex = acceptJson["sessionKeyHex"] ?: ""
-                        if (assignedId.isEmpty() || sessionKeyHex.isEmpty()) {
+                            val expectedProof = expectedHostProof
+                            if (expectedProof != null) {
+                                val hostProof = runCatching {
+                                    HostServer.fromHex(acceptJson["hostProofHex"] ?: "")
+                                }.getOrDefault(ByteArray(0))
+                                if (!KeyExchange.constantTimeEquals(expectedProof, hostProof)) {
+                                    handshakeDone.set(true)
+                                    closeSession(ConnectionState.Rejected("Host authentication failed"))
+                                    return
+                                }
+                            }
+                            val assignedId = acceptJson["assignedMemberId"] ?: ""
+                            val sessionKeyHex = acceptJson["sessionKeyHex"] ?: ""
+                            if (assignedId.isEmpty() || sessionKeyHex.isEmpty()) {
+                                handshakeDone.set(true)
+                                closeSession(ConnectionState.Error("Incomplete JOIN_ACCEPT payload"))
+                                return
+                            }
+                            assignedMemberId = assignedId
+                            sessionKey = HostServer.fromHex(sessionKeyHex)
+                            _connectionState.value = ConnectionState.Connected
                             handshakeDone.set(true)
-                            closeSession(ConnectionState.Error("Incomplete JOIN_ACCEPT payload"))
-                            return
+                            scope.launch { readLoop(currentTransport) }
+                        } finally {
+                            unlockedSharedSecret?.fill(0)
+                            unlockedKeysToClear?.wrapKey?.fill(0)
+                            unlockedKeysToClear?.authMacKey?.fill(0)
                         }
-                        assignedMemberId = assignedId
-                        sessionKey = HostServer.fromHex(sessionKeyHex)
-                        _connectionState.value = ConnectionState.Connected
-                        handshakeDone.set(true)
-                        scope.launch { readLoop(currentTransport) }
                     }
                     PacketType.JOIN_REJECT -> {
                         val json = ControlJson.parseObject(String(packet.payload, Charsets.UTF_8))
@@ -266,6 +295,9 @@ class ClientConnection private constructor(
         } finally {
             handshakeDone.set(true)
             handshakeWatchdog.cancel()
+            derivedKeys?.wrapKey?.fill(0)
+            derivedKeys?.authMacKey?.fill(0)
+            expectedHostProof?.fill(0)
         }
     }
 
@@ -326,19 +358,19 @@ class ClientConnection private constructor(
 
     fun sendPacket(packet: Packet) {
         if (closed.get() || transport == null) return
-        enqueueFrame(packet.toByteArray())
+        enqueueFrame(packet.type, packet.toByteArray())
     }
 
-    private fun enqueueFrame(frame: ByteArray): Boolean {
+    private fun enqueueFrame(type: PacketType, frame: ByteArray): Boolean {
         if (closed.get()) return false
-        return outboundChannel.trySend(frame).isSuccess
+        return outboundQueue.enqueue(type, frame)
     }
 
     fun leave() {
         if (closed.get()) return
         val sender = assignedMemberId ?: clientId
-        enqueueFrame(Packet(PacketType.LEAVE, sender).toByteArray())
-        outboundChannel.close()
+        enqueueFrame(PacketType.LEAVE, Packet(PacketType.LEAVE, sender).toByteArray())
+        outboundQueue.closeForFlush()
         scope.launch {
             withTimeoutOrNull(500L) { writerJob?.join() }
             closeSession(ConnectionState.Disconnected)
@@ -352,7 +384,7 @@ class ClientConnection private constructor(
     private fun closeSession(nextState: ConnectionState?) {
         if (closed.compareAndSet(false, true)) {
             if (nextState != null) _connectionState.value = nextState
-            outboundChannel.close()
+            outboundQueue.closeImmediately()
             writerJob?.cancel()
             replayWindow.clear()
             try {
@@ -361,7 +393,11 @@ class ClientConnection private constructor(
                 Log.e(TAG, "Error closing client socket", e)
             }
             transport = null
+            val keyToClear = sessionKey
+            sessionKey = null
             clientJob.cancel()
+            // Zero sessionKey only after reader/writer coroutines complete.
+            clientJob.invokeOnCompletion { keyToClear?.fill(0) }
         }
     }
 

@@ -55,4 +55,33 @@ class PacketTest {
         assertEquals(packet.sequenceNumber, readPacket.sequenceNumber)
         assertArrayEquals(packet.payload, readPacket.payload)
     }
+
+    @Test
+    fun testPostAuthPayloadCapEnforcedAt64Kb() {
+        assertEquals(64 * 1024, Packet.MAX_PAYLOAD_BYTES)
+
+        val maxAllowed = Packet(
+            type = PacketType.AUDIO,
+            senderId = "member-ok",
+            sequenceNumber = 7L,
+            payload = ByteArray(Packet.MAX_PAYLOAD_BYTES) { (it % 127).toByte() }
+        )
+        val parsed = Packet.fromByteArray(maxAllowed.toByteArray())
+        assertEquals(Packet.MAX_PAYLOAD_BYTES, parsed.payload.size)
+
+        val oversized = Packet(
+            type = PacketType.AUDIO,
+            senderId = "member-too-big",
+            sequenceNumber = 8L,
+            payload = ByteArray(Packet.MAX_PAYLOAD_BYTES + 1)
+        )
+        val bytes = oversized.toByteArray()
+        var threw = false
+        try {
+            Packet.fromByteArray(bytes)
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertEquals("Expected IllegalArgumentException for oversized payload", true, threw)
+    }
 }

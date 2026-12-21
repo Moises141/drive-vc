@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class VoiceRoomManager(
     private val context: Context? = null,
@@ -50,7 +51,7 @@ class VoiceRoomManager(
     private var hostServer: HostServer? = null
     private var clientConnection: ClientConnection? = null
 
-    private var sequenceNumber = 0L
+    private val sequenceNumber = AtomicLong(0L)
 
     private val speakingMap = ConcurrentHashMap<String, Long>()
     private var lastSpeakingUpdateMs = 0L
@@ -410,7 +411,7 @@ class VoiceRoomManager(
             val currentState = _uiState.value
             if (currentState.pttState == PttState.TALKING) {
                 val key = server.sessionKey
-                val seq = sequenceNumber++
+                val seq = sequenceNumber.getAndIncrement()
                 val aad = SessionCrypto.buildAad(PacketType.AUDIO, currentState.userId, seq)
                 val encryptedPayload = SessionCrypto.encrypt(rawAudioFrame, key, aad)
                 val packet = Packet(

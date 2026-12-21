@@ -65,7 +65,7 @@ data class Packet(
         const val MAGIC_0: Byte = 0x44 // 'D'
         const val MAGIC_1: Byte = 0x56 // 'V'
         const val MAX_HANDSHAKE_PAYLOAD_BYTES: Int = 16 * 1024 // 16 KB pre-auth cap
-        const val MAX_PAYLOAD_BYTES: Int = 10 * 1024 * 1024 // 10 MB sanity cap
+        const val MAX_PAYLOAD_BYTES: Int = 64 * 1024 // 64 KB post-auth cap
 
         fun fromByteArray(bytes: ByteArray, maxPayloadBytes: Int = MAX_PAYLOAD_BYTES): Packet {
             val bais = ByteArrayInputStream(bytes)
