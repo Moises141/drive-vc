@@ -8,6 +8,7 @@ data class Room(
     val hostId: String,
     val hostAlias: String,
     val hostBluetoothAddress: String = "",
+    val l2capPsm: Int = 0,
     val isLocked: Boolean = false,
     val maxMembers: Int = 8,
     val members: List<Member> = emptyList(),

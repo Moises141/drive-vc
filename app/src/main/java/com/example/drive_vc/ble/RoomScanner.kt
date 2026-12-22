@@ -2,6 +2,7 @@ package com.example.drive_vc.ble
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
@@ -10,25 +11,39 @@ import android.bluetooth.le.ScanSettings
 import android.os.ParcelUuid
 import android.util.Log
 import com.example.drive_vc.model.Room
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
 data class DiscoveredRoom(
     val room: Room,
     val deviceAddress: String,
     val rssi: Int,
-    val lastSeenTimestamp: Long = System.currentTimeMillis()
+    val lastSeenTimestamp: Long = System.currentTimeMillis(),
+    val bleAddress: String = deviceAddress,
+    val l2capPsm: Int = room.l2capPsm,
+    val bleDevice: BluetoothDevice? = null
 )
 
 class RoomScanner(
     private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null },
-    private val staleTimeoutMs: Long = ROOM_STALE_TIMEOUT_MS
+    private val staleTimeoutMs: Long = ROOM_STALE_TIMEOUT_MS,
+    private val pruneIntervalMs: Long = ROOM_PRUNE_INTERVAL_MS
 ) {
 
     private var scanner: BluetoothLeScanner? = null
     private var scanCallback: ScanCallback? = null
+    private val pruneJobLock = Any()
+    private val pruneScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var pruneJob: Job? = null
 
     private val _discoveredRoomsMap = ConcurrentHashMap<String, DiscoveredRoom>()
     private val _discoveredRooms = MutableStateFlow<List<DiscoveredRoom>>(emptyList())
@@ -36,6 +51,9 @@ class RoomScanner(
 
     var isScanning: Boolean = false
         private set
+
+    val roomStaleTimeoutMs: Long
+        get() = staleTimeoutMs
 
     @SuppressLint("MissingPermission")
     fun startScan(
@@ -93,12 +111,18 @@ class RoomScanner(
                     rssi = result.rssi
                 ) ?: return
 
-                // Prefer Classic MAC embedded in v2 advert for RFCOMM connections
-                val connectAddress = room.hostBluetoothAddress.ifEmpty { bleAddress }
+                val classicMac = ClassicMacResolver.normalize(room.hostBluetoothAddress)
+                val connectAddress = classicMac ?: bleAddress
                 val discovered = recordRoom(
-                    room = room,
+                    room = room.copy(
+                        hostBluetoothAddress = classicMac.orEmpty(),
+                        l2capPsm = room.l2capPsm
+                    ),
                     deviceAddress = connectAddress,
-                    rssi = result.rssi
+                    rssi = result.rssi,
+                    bleAddress = bleAddress,
+                    l2capPsm = room.l2capPsm,
+                    bleDevice = result.device
                 )
                 onRoomDiscovered?.invoke(discovered)
             }
@@ -114,6 +138,7 @@ class RoomScanner(
         try {
             scanner?.startScan(listOf(filter), settings, scanCallback)
             isScanning = true
+            startExpirationTicker()
             Log.d(TAG, "BLE Scan started successfully filtering by Drive_VC Service UUID")
         } catch (e: Exception) {
             isScanning = false
@@ -126,14 +151,20 @@ class RoomScanner(
         room: Room,
         deviceAddress: String,
         rssi: Int,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        bleAddress: String = deviceAddress,
+        l2capPsm: Int = room.l2capPsm,
+        bleDevice: BluetoothDevice? = null
     ): DiscoveredRoom {
         val key = room.id.ifEmpty { deviceAddress }
         val discovered = DiscoveredRoom(
             room = room,
             deviceAddress = deviceAddress,
             rssi = rssi,
-            lastSeenTimestamp = nowMs
+            lastSeenTimestamp = nowMs,
+            bleAddress = bleAddress,
+            l2capPsm = l2capPsm,
+            bleDevice = bleDevice
         )
         _discoveredRoomsMap[key] = discovered
         pruneStaleRooms(nowMs)
@@ -144,11 +175,60 @@ class RoomScanner(
         val iterator = _discoveredRoomsMap.entries.iterator()
         while (iterator.hasNext()) {
             val entry = iterator.next()
-            if (nowMs - entry.value.lastSeenTimestamp > staleTimeoutMs) {
+            if (isExpired(entry.value, nowMs)) {
                 iterator.remove()
             }
         }
         _discoveredRooms.value = _discoveredRoomsMap.values.toList()
+    }
+
+    fun isExpired(room: DiscoveredRoom, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return nowMs - room.lastSeenTimestamp > staleTimeoutMs
+    }
+
+    fun findLiveRoom(
+        discoveredRoom: DiscoveredRoom,
+        nowMs: Long = System.currentTimeMillis()
+    ): DiscoveredRoom? {
+        pruneStaleRooms(nowMs)
+        val cached = lookupCachedRoom(discoveredRoom)
+        if (cached != null) {
+            return cached.takeUnless { isExpired(it, nowMs) }
+        }
+        if (_discoveredRoomsMap.isNotEmpty()) {
+            return null
+        }
+        return discoveredRoom.takeUnless { isExpired(it, nowMs) }
+    }
+
+    internal fun startExpirationTicker() {
+        synchronized(pruneJobLock) {
+            if (pruneJob?.isActive == true) return
+            pruneJob = pruneScope.launch {
+                while (isActive) {
+                    delay(pruneIntervalMs.coerceAtLeast(1L))
+                    pruneStaleRooms()
+                }
+            }
+        }
+    }
+
+    internal fun stopExpirationTicker() {
+        synchronized(pruneJobLock) {
+            pruneJob?.cancel()
+            pruneJob = null
+        }
+    }
+
+    private fun lookupCachedRoom(discoveredRoom: DiscoveredRoom): DiscoveredRoom? {
+        val roomId = discoveredRoom.room.id
+        if (roomId.isNotEmpty()) {
+            _discoveredRoomsMap[roomId]?.let { return it }
+        }
+        return _discoveredRoomsMap.values.firstOrNull { cached ->
+            cached.deviceAddress.equals(discoveredRoom.deviceAddress, ignoreCase = true) ||
+                cached.bleAddress.equals(discoveredRoom.bleAddress, ignoreCase = true)
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -162,6 +242,7 @@ class RoomScanner(
         }
         isScanning = false
         scanCallback = null
+        pruneStaleRooms()
     }
 
     fun clearDiscoveredRooms() {
@@ -172,6 +253,7 @@ class RoomScanner(
     companion object {
         private const val TAG = "RoomScanner"
         const val ROOM_STALE_TIMEOUT_MS = 15_000L
+        const val ROOM_PRUNE_INTERVAL_MS = 1_000L
         // ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY (API 33)
         private const val SCAN_FAILED_SCANNING_TOO_FREQUENTLY = 6
 

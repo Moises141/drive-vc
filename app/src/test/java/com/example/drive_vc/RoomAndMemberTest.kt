@@ -56,9 +56,11 @@ class RoomAndMemberTest {
         )
 
         assertNotNull(decodedRoom)
-        // v2 Manufacturer Data without Classic MAC allows up to 15 bytes for room name
+        // v3 Manufacturer Data without Classic MAC leaves hostBluetoothAddress empty.
+        // The scanner keeps the BLE scan address separately for L2CAP joins.
         assertEquals("Highway Convoy", decodedRoom!!.name)
         assertTrue(decodedRoom.isLocked)
-        assertEquals("AA:BB:CC:DD:EE:FF", decodedRoom.hostBluetoothAddress)
+        assertEquals("", decodedRoom.hostBluetoothAddress)
+        assertEquals(0, decodedRoom.l2capPsm)
     }
 }

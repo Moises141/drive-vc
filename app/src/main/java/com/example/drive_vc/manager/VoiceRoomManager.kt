@@ -12,10 +12,13 @@ import androidx.core.content.ContextCompat
 import com.example.drive_vc.audio.AudioMixer
 import com.example.drive_vc.audio.MicCapture
 import com.example.drive_vc.audio.Speaker
+import com.example.drive_vc.ble.ClassicMacResolver
 import com.example.drive_vc.ble.DiscoveredRoom
 import com.example.drive_vc.ble.DriveVcConstants
 import com.example.drive_vc.ble.RoomAdvertiser
+import com.example.drive_vc.ble.RoomConnectPlanner
 import com.example.drive_vc.ble.RoomScanner
+import com.example.drive_vc.ble.RoomTransport
 import com.example.drive_vc.model.AliasGenerator
 import com.example.drive_vc.model.Member
 import com.example.drive_vc.model.Packet
@@ -44,7 +47,7 @@ import java.util.concurrent.atomic.AtomicLong
 class VoiceRoomManager(
     private val context: Context? = null,
     private val roomScanner: RoomScanner = RoomScanner(),
-    private val roomAdvertiser: RoomAdvertiser = RoomAdvertiser(),
+    private val roomAdvertiser: RoomAdvertiser = RoomAdvertiser(context = context),
     private val micCapture: MicCapture = MicCapture(),
     private val speaker: Speaker = Speaker(),
     private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null }
@@ -245,10 +248,15 @@ class VoiceRoomManager(
             return
         }
 
+        val hostedRoom = newRoom.copy(
+            hostBluetoothAddress = ClassicMacResolver.resolve(bluetoothAdapter, context).orEmpty(),
+            l2capPsm = server.l2capPsm
+        )
+
         roomAdvertiser.startAdvertising(
-            room = newRoom,
+            room = hostedRoom,
             onSuccess = {
-                Log.d(TAG, "Successfully started advertising room: ${newRoom.name}")
+                Log.d(TAG, "Successfully started advertising room: ${hostedRoom.name}")
             },
             onFailure = { errorCode ->
                 val reason = RoomAdvertiser.getErrorMessage(errorCode)
@@ -261,7 +269,7 @@ class VoiceRoomManager(
         _uiState.value = _uiState.value.copy(
             status = RoomSessionStatus.HOSTING,
             role = RoomRole.HOST,
-            currentRoom = newRoom,
+            currentRoom = hostedRoom,
             userId = userId,
             userAlias = userAlias,
             members = listOf(hostMember),
@@ -273,7 +281,7 @@ class VoiceRoomManager(
             server.members.collect { membersList ->
                 _uiState.value = _uiState.value.copy(members = mergeMemberSpeaking(membersList))
                 if (membersList.size > 1) {
-                    roomAdvertiser.updateRoom(newRoom.copy(members = membersList))
+                    roomAdvertiser.updateRoom(hostedRoom.copy(members = membersList))
                 }
             }
         }
@@ -289,9 +297,21 @@ class VoiceRoomManager(
     }
 
     fun joinRoom(discoveredRoom: DiscoveredRoom, pin: String = "") {
-        if (discoveredRoom.room.isLocked && pin.isEmpty()) {
+        val liveRoom = roomScanner.findLiveRoom(discoveredRoom)
+        if (liveRoom == null) {
             _uiState.value = _uiState.value.copy(
-                pinPrompt = PinAuthPrompt(discoveredRoom = discoveredRoom)
+                status = RoomSessionStatus.ERROR,
+                role = RoomRole.NONE,
+                currentRoom = null,
+                pinPrompt = null,
+                errorMessage = "This room is no longer available. It may have closed or gone out of range."
+            )
+            return
+        }
+
+        if (liveRoom.room.isLocked && pin.isEmpty()) {
+            _uiState.value = _uiState.value.copy(
+                pinPrompt = PinAuthPrompt(discoveredRoom = liveRoom)
             )
             return
         }
@@ -303,11 +323,30 @@ class VoiceRoomManager(
         val userId = currentState.userId.ifEmpty { UUID.randomUUID().toString() }
         val userAlias = currentState.userAlias.ifEmpty { AliasGenerator.generateAlias() }
 
-        val device = bluetoothAdapter?.getRemoteDevice(discoveredRoom.deviceAddress)
+        val connectPlan = RoomConnectPlanner.plan(liveRoom)
+        if (connectPlan == null) {
+            _uiState.value = _uiState.value.copy(
+                status = RoomSessionStatus.ERROR,
+                errorMessage = "This room did not advertise an L2CAP channel or a Classic Bluetooth address."
+            )
+            return
+        }
+
+        val device = try {
+            if (connectPlan.transport == RoomTransport.L2CAP) {
+                liveRoom.bleDevice
+                    ?: bluetoothAdapter?.getRemoteDevice(connectPlan.deviceAddress)
+            } else {
+                bluetoothAdapter?.getRemoteDevice(connectPlan.deviceAddress)
+            }
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "Invalid Bluetooth address ${connectPlan.deviceAddress}", e)
+            null
+        }
         if (device == null) {
             _uiState.value = _uiState.value.copy(
                 status = RoomSessionStatus.ERROR,
-                errorMessage = "Invalid Bluetooth device address: ${discoveredRoom.deviceAddress}"
+                errorMessage = "Invalid Bluetooth device address: ${connectPlan.deviceAddress}"
             )
             return
         }
@@ -316,14 +355,16 @@ class VoiceRoomManager(
             device = device,
             clientId = userId,
             clientAlias = userAlias,
-            pin = pin
+            pin = pin,
+            l2capPsm = connectPlan.l2capPsm,
+            preferredTransport = connectPlan.transport
         )
         clientConnection = client
 
         _uiState.value = _uiState.value.copy(
             status = RoomSessionStatus.CONNECTING,
             role = RoomRole.CLIENT,
-            currentRoom = discoveredRoom.room,
+            currentRoom = liveRoom.room,
             userId = userId,
             userAlias = userAlias,
             pinPrompt = null,
