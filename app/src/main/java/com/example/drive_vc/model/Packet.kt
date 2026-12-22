@@ -37,6 +37,9 @@ data class Packet(
 
     fun toByteArray(): ByteArray {
         val senderIdBytes = senderId.toByteArray(Charsets.UTF_8)
+        require(senderIdBytes.size <= MAX_SENDER_ID_BYTES) {
+            "Sender ID exceeds $MAX_SENDER_ID_BYTES bytes"
+        }
         val baos = ByteArrayOutputStream(17 + senderIdBytes.size + payload.size)
         val dos = DataOutputStream(baos)
         dos.writeByte(MAGIC_0.toInt())
@@ -66,6 +69,7 @@ data class Packet(
         const val MAGIC_1: Byte = 0x56 // 'V'
         const val MAX_HANDSHAKE_PAYLOAD_BYTES: Int = 16 * 1024 // 16 KB pre-auth cap
         const val MAX_PAYLOAD_BYTES: Int = 64 * 1024 // 64 KB post-auth cap
+        const val MAX_SENDER_ID_BYTES: Int = 64
 
         fun fromByteArray(bytes: ByteArray, maxPayloadBytes: Int = MAX_PAYLOAD_BYTES): Packet {
             val bais = ByteArrayInputStream(bytes)
@@ -90,6 +94,9 @@ data class Packet(
             val type = PacketType.fromCode(typeCode)
 
             val senderIdLen = dis.readUnsignedShort()
+            if (senderIdLen > MAX_SENDER_ID_BYTES) {
+                throw IllegalArgumentException("Invalid sender ID length: $senderIdLen")
+            }
             val senderIdBytes = ByteArray(senderIdLen)
             dis.readFully(senderIdBytes)
             val senderId = String(senderIdBytes, Charsets.UTF_8)

@@ -124,7 +124,9 @@ fun CreateRoomScreen(
                                 if (!it) pinCode = ""
                             },
                             pinCode = pinCode,
-                            onPinCodeChange = { if (it.length <= 6) pinCode = it }
+                            onPinCodeChange = { input ->
+                                pinCode = input.filter { ch -> ch.isDigit() }.take(6)
+                            }
                         )
                     }
 
@@ -150,7 +152,9 @@ fun CreateRoomScreen(
                             if (!it) pinCode = ""
                         },
                         pinCode = pinCode,
-                        onPinCodeChange = { if (it.length <= 6) pinCode = it }
+                        onPinCodeChange = { input ->
+                            pinCode = input.filter { ch -> ch.isDigit() }.take(6)
+                        }
                     )
 
                     MaxMembersSection(
@@ -167,12 +171,14 @@ fun CreateRoomScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                val pinReady = !isPinProtected || pinCode.trim().length in 4..6
                 Button(
                     onClick = {
                         val finalRoomName = roomName.ifBlank { "$userAlias's Room" }
                         val finalPin = if (isPinProtected) pinCode.trim() else ""
                         onHostRoom(finalRoomName, finalPin, maxMembers)
                     },
+                    enabled = pinReady,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(DriveDimens.PrimaryAction),

@@ -53,14 +53,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import android.os.SystemClock
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -84,15 +83,16 @@ fun InRoomScreen(
     onPttPressChange: (Boolean) -> Unit,
     onTogglePtt: () -> Unit,
     onToggleMute: () -> Unit,
+    onToggleOpenMic: () -> Unit,
+    onToggleDeafen: () -> Unit,
     onLeaveRoom: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val room = uiState.currentRoom ?: Room(name = "Voice Room", hostId = "", hostAlias = "")
     val configuration = LocalConfiguration.current
     val isWideScreen = configuration.screenWidthDp >= 600
-
-    var isOpenMicMode by remember { mutableStateOf(false) }
-    var isDeafened by remember { mutableStateOf(false) }
+    val isOpenMicMode = uiState.isOpenMic
+    val isDeafened = uiState.isDeafened
 
     Scaffold(
         topBar = {
@@ -215,8 +215,9 @@ fun InRoomScreen(
                         onPttPressChange = onPttPressChange,
                         onTogglePtt = onTogglePtt,
                         onToggleMute = onToggleMute,
-                        onToggleOpenMic = { isOpenMicMode = !isOpenMicMode },
-                        onToggleDeafen = { isDeafened = !isDeafened },
+                        onToggleOpenMic = onToggleOpenMic,
+                        onToggleDeafen = onToggleDeafen,
+                        isPttPressed = uiState.isPttPressed,
                         onLeaveRoom = onLeaveRoom
                     )
                 }
@@ -258,8 +259,9 @@ fun InRoomScreen(
                     onPttPressChange = onPttPressChange,
                     onTogglePtt = onTogglePtt,
                     onToggleMute = onToggleMute,
-                    onToggleOpenMic = { isOpenMicMode = !isOpenMicMode },
-                    onToggleDeafen = { isDeafened = !isDeafened },
+                    onToggleOpenMic = onToggleOpenMic,
+                    onToggleDeafen = onToggleDeafen,
+                    isPttPressed = uiState.isPttPressed,
                     onLeaveRoom = onLeaveRoom
                 )
             }
@@ -536,9 +538,12 @@ fun DrivingPttConsole(
     onToggleOpenMic: () -> Unit,
     onToggleDeafen: () -> Unit,
     onLeaveRoom: () -> Unit,
+    isPttPressed: Boolean,
     modifier: Modifier = Modifier
 ) {
     val isTalking = pttState == PttState.TALKING || (isOpenMicMode && !isMuted)
+    val latestPttPressed = rememberUpdatedState(isPttPressed)
+    val latestOnPttPressChange = rememberUpdatedState(onPttPressChange)
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -666,12 +671,16 @@ fun DrivingPttConsole(
                         if (!isMuted && !isOpenMicMode) {
                             detectTapGestures(
                                 onPress = {
-                                    onPttPressChange(true)
+                                    val wasLatched = latestPttPressed.value
+                                    if (!wasLatched) {
+                                        latestOnPttPressChange.value(true)
+                                    }
+                                    val pressedAt = SystemClock.uptimeMillis()
                                     tryAwaitRelease()
-                                    onPttPressChange(false)
-                                },
-                                onTap = {
-                                    onTogglePtt()
+                                    val heldMs = SystemClock.uptimeMillis() - pressedAt
+                                    if (wasLatched || heldMs >= PTT_HOLD_THRESHOLD_MS) {
+                                        latestOnPttPressChange.value(false)
+                                    }
                                 }
                             )
                         }
@@ -826,6 +835,8 @@ fun PulsingDot(color: Color) {
     )
 }
 
+private const val PTT_HOLD_THRESHOLD_MS = 280L
+
 @Composable
 fun RadarPulseRing() {
     val infiniteTransition = rememberInfiniteTransition(label = "PttRing")
@@ -881,6 +892,8 @@ fun InRoomScreenPreview() {
             onPttPressChange = {},
             onTogglePtt = {},
             onToggleMute = {},
+            onToggleOpenMic = {},
+            onToggleDeafen = {},
             onLeaveRoom = {}
         )
     }

@@ -184,6 +184,12 @@ fun DriveVcApp(
                         onToggleMute = {
                             voiceRoomManager.toggleMute()
                         },
+                        onToggleOpenMic = {
+                            voiceRoomManager.toggleOpenMic()
+                        },
+                        onToggleDeafen = {
+                            voiceRoomManager.toggleDeafen()
+                        },
                         onLeaveRoom = {
                             voiceRoomManager.leaveRoom()
                             currentRoute = AppRoute.RoomList

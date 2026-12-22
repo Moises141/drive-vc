@@ -247,4 +247,38 @@ class TransportTest {
             pair.close()
         }
     }
+
+    @Test
+    fun leaveFlushesLeavePacketBeforeClosing() = runBlocking {
+        val pair = TransportPair()
+        val server = HostServer(
+            room = Room(name = "Convoy", hostId = "host-1", hostAlias = "Lead", maxMembers = 4),
+            bluetoothAdapter = null
+        )
+        val client = ClientConnection.forTesting(
+            clientId = "guest",
+            clientAlias = "Guest",
+            transportFactory = { pair.client }
+        )
+        server.startForTesting()
+        try {
+            server.acceptTransport(pair.host)
+            client.connect()
+            withTimeout(5_000) {
+                client.connectionState.first { it is ConnectionState.Connected }
+                server.members.first { it.size == 2 }
+            }
+
+            client.leave()
+            withTimeout(5_000) {
+                server.members.first { it.size == 1 }
+                client.connectionState.first { it is ConnectionState.Disconnected }
+            }
+            Unit
+        } finally {
+            client.disconnect()
+            server.stopServer()
+            pair.close()
+        }
+    }
 }
