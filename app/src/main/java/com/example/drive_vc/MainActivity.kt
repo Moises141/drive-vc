@@ -1,10 +1,15 @@
 package com.example.drive_vc
 
+import android.app.Activity
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -108,6 +113,18 @@ fun DriveVcApp(
     val uiState by voiceRoomManager.uiState.collectAsStateWithLifecycle()
     var currentRoute by remember { mutableStateOf<AppRoute>(AppRoute.RoomList) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val enableBluetoothLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        voiceRoomManager.onBluetoothEnableResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(uiState.requestEnableBluetooth) {
+        if (uiState.requestEnableBluetooth) {
+            voiceRoomManager.consumeBluetoothEnableRequest()
+            enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+        }
+    }
 
     // Auto navigate based on session status
     LaunchedEffect(uiState.status) {

@@ -1,9 +1,14 @@
 package com.example.drive_vc.manager
 
+import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.LocationManager
+import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
+import androidx.core.content.ContextCompat
 import com.example.drive_vc.audio.AudioMixer
 import com.example.drive_vc.audio.MicCapture
 import com.example.drive_vc.audio.Speaker
@@ -53,6 +58,7 @@ class VoiceRoomManager(
 
     private var hostServer: HostServer? = null
     private var clientConnection: ClientConnection? = null
+    private var lastScanLowPower: Boolean = false
 
     private val sequenceNumber = AtomicLong(0L)
 
@@ -99,20 +105,93 @@ class VoiceRoomManager(
 
     fun startScanning(lowPower: Boolean = false) {
         if (roomScanner.isScanning) return
+        lastScanLowPower = lowPower
+
+        val adapter = bluetoothAdapter
+        if (adapter == null) {
+            _uiState.value = _uiState.value.copy(
+                isScanning = false,
+                requestEnableBluetooth = false,
+                errorMessage = "Bluetooth is not available on this device. BLE scanning requires Bluetooth hardware."
+            )
+            return
+        }
+        if (!adapter.isEnabled) {
+            _uiState.value = _uiState.value.copy(
+                isScanning = false,
+                requestEnableBluetooth = true,
+                errorMessage = "Bluetooth is turned off. Turn on Bluetooth to scan for nearby rooms."
+            )
+            return
+        }
+
+        val locationBlocker = legacyBleScanLocationBlocker()
+        if (locationBlocker != null) {
+            _uiState.value = _uiState.value.copy(
+                isScanning = false,
+                requestEnableBluetooth = false,
+                errorMessage = locationBlocker
+            )
+            return
+        }
+
         _uiState.value = _uiState.value.copy(
             isScanning = true,
             status = if (_uiState.value.status == RoomSessionStatus.IDLE) RoomSessionStatus.SCANNING else _uiState.value.status,
-            errorMessage = null
+            errorMessage = null,
+            requestEnableBluetooth = false
         )
         roomScanner.startScan(
             lowPower = lowPower,
             onScanFailed = { errorCode ->
                 _uiState.value = _uiState.value.copy(
                     isScanning = false,
-                    errorMessage = "Scan failed with error code $errorCode"
+                    errorMessage = RoomScanner.getErrorMessage(errorCode)
                 )
             }
         )
+    }
+
+    fun consumeBluetoothEnableRequest() {
+        if (_uiState.value.requestEnableBluetooth) {
+            _uiState.value = _uiState.value.copy(requestEnableBluetooth = false)
+        }
+    }
+
+    fun onBluetoothEnableResult(enabled: Boolean) {
+        consumeBluetoothEnableRequest()
+        if (enabled) {
+            startScanning(lowPower = lastScanLowPower)
+        }
+    }
+
+    /**
+     * On Android 11 (API 30) and lower, BLE scans return empty results unless
+     * ACCESS_FINE_LOCATION is granted and Location Services are enabled.
+     */
+    private fun legacyBleScanLocationBlocker(): String? {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.R) return null
+        val ctx = context ?: return null
+
+        val fineGranted = ContextCompat.checkSelfPermission(
+            ctx,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!fineGranted) {
+            return "Location permission is required to scan for nearby rooms on this Android version. Grant ACCESS_FINE_LOCATION and try again."
+        }
+
+        val locationManager = ctx.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val locationEnabled = when {
+            locationManager == null -> false
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> locationManager.isLocationEnabled
+            else -> locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+                locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+        }
+        if (!locationEnabled) {
+            return "Location Services are turned off. Enable Location to scan for nearby rooms on this Android version."
+        }
+        return null
     }
 
     fun stopScanning() {
@@ -456,7 +535,10 @@ class VoiceRoomManager(
     }
 
     fun resetError() {
-        _uiState.value = _uiState.value.copy(errorMessage = null)
+        _uiState.value = _uiState.value.copy(
+            errorMessage = null,
+            requestEnableBluetooth = false
+        )
     }
 
     private fun startAudioPipelineForHost(server: HostServer) {

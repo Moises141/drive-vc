@@ -197,4 +197,16 @@ class VoiceRoomManagerTest {
         manager.resetError()
         assertNull(manager.uiState.value.errorMessage)
     }
+
+    @Test
+    fun testStartScanningWithoutBluetoothAdapterShowsClearError() {
+        manager = VoiceRoomManager(context = null, bluetoothAdapter = null)
+        manager.startScanning()
+
+        val state = manager.uiState.value
+        assertFalse(state.isScanning)
+        assertFalse(state.requestEnableBluetooth)
+        assertNotNull(state.errorMessage)
+        assertTrue(state.errorMessage!!.contains("Bluetooth is not available"))
+    }
 }

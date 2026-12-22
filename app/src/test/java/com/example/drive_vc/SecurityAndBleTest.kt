@@ -1,5 +1,6 @@
 package com.example.drive_vc
 
+import android.bluetooth.le.ScanCallback
 import com.example.drive_vc.ble.RoomAdvertiser
 import com.example.drive_vc.ble.RoomScanner
 import com.example.drive_vc.model.Member
@@ -113,5 +114,40 @@ class SecurityAndBleTest {
         assertEquals(1, scanner.discoveredRooms.value.size)
         scanner.pruneStaleRooms(nowMs = 6_500L)
         assertTrue(scanner.discoveredRooms.value.isEmpty())
+    }
+
+    @Test
+    fun testRoomScannerErrorMessagesAreReadable() {
+        assertEquals(
+            "A BLE scan is already running",
+            RoomScanner.getErrorMessage(ScanCallback.SCAN_FAILED_ALREADY_STARTED)
+        )
+        assertEquals(
+            "The app could not register for BLE scanning",
+            RoomScanner.getErrorMessage(ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED)
+        )
+        assertEquals(
+            "Internal Bluetooth system error while scanning",
+            RoomScanner.getErrorMessage(ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
+        )
+        assertTrue(
+            RoomScanner.getErrorMessage(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED)
+                .contains("BLE scanning is unavailable")
+        )
+        assertEquals(
+            "The device is out of BLE scan resources",
+            RoomScanner.getErrorMessage(ScanCallback.SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES)
+        )
+        assertTrue(RoomScanner.getErrorMessage(6).contains("too frequently"))
+        assertEquals("Unknown BLE scan error (code 99)", RoomScanner.getErrorMessage(99))
+    }
+
+    @Test
+    fun testRoomScannerStartScanWithoutAdapterReportsFeatureUnsupported() {
+        val scanner = RoomScanner(bluetoothAdapter = null)
+        var errorCode: Int? = null
+        scanner.startScan(onScanFailed = { errorCode = it })
+        assertEquals(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED, errorCode)
+        assertFalse(scanner.isScanning)
     }
 }
