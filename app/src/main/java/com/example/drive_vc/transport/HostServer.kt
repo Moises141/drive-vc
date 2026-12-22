@@ -62,11 +62,11 @@ class HostServer(
     }
 
     @SuppressLint("MissingPermission")
-    fun startServer() {
-        if (isRunning) return
+    fun startServer(): Boolean {
+        if (isRunning) return true
         if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
             Log.e(TAG, "Bluetooth adapter not available or disabled")
-            return
+            return false
         }
         isRunning = true
         scope.launch {
@@ -100,6 +100,7 @@ class HostServer(
                 stopServer()
             }
         }
+        return true
     }
 
     private fun handleNewSocket(socket: BluetoothSocket) {

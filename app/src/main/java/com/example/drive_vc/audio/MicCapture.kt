@@ -20,7 +20,7 @@ class MicCapture(
     @Volatile
     private var isRecording = false
     @Volatile
-    private var isMuted = false
+    private var isMuted = true
 
     private val captureJob = Job()
     private val scope = CoroutineScope(Dispatchers.IO + captureJob)

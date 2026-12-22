@@ -159,6 +159,29 @@ class VoiceRoomManagerTest {
     }
 
     @Test
+    fun testOpenMicAndDeafenState() {
+        manager.setOpenMic(true)
+        assertTrue(manager.uiState.value.isOpenMic)
+        assertEquals(PttState.TALKING, manager.uiState.value.pttState)
+        assertFalse(manager.uiState.value.isPttPressed)
+
+        manager.setMuted(true)
+        assertEquals(PttState.MUTED, manager.uiState.value.pttState)
+
+        manager.setMuted(false)
+        assertEquals(PttState.TALKING, manager.uiState.value.pttState)
+
+        manager.setOpenMic(false)
+        assertFalse(manager.uiState.value.isOpenMic)
+        assertEquals(PttState.LISTENING, manager.uiState.value.pttState)
+
+        manager.setDeafened(true)
+        assertTrue(manager.uiState.value.isDeafened)
+        manager.setDeafened(false)
+        assertFalse(manager.uiState.value.isDeafened)
+    }
+
+    @Test
     fun testResetError() {
         manager.joinRoom(
             DiscoveredRoom(

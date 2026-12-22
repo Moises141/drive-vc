@@ -41,6 +41,8 @@ data class VoiceRoomUiState(
     val userId: String = "",
     val isMuted: Boolean = false,
     val isPttPressed: Boolean = false,
+    val isOpenMic: Boolean = false,
+    val isDeafened: Boolean = false,
     val pttState: PttState = PttState.LISTENING,
     val members: List<Member> = emptyList(),
     val discoveredRooms: List<DiscoveredRoom> = emptyList(),

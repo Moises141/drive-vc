@@ -25,10 +25,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -80,7 +83,7 @@ class VoiceRoomManager(
         if (sessionScope == null) {
             val job = SupervisorJob(managerJob)
             sessionJob = job
-            sessionScope = CoroutineScope(Dispatchers.Main + job)
+            sessionScope = CoroutineScope(Dispatchers.Default + job)
         }
         return sessionScope!!
     }
@@ -150,7 +153,18 @@ class VoiceRoomManager(
 
         val server = HostServer(newRoom, roomPin = pin)
         hostServer = server
-        server.startServer()
+        val started = server.startServer()
+        if (!started && bluetoothAdapter != null) {
+            hostServer = null
+            _uiState.value = _uiState.value.copy(
+                status = RoomSessionStatus.ERROR,
+                role = RoomRole.NONE,
+                currentRoom = null,
+                members = emptyList(),
+                errorMessage = "Bluetooth is off or unavailable. Enable Bluetooth to host a room."
+            )
+            return
+        }
 
         roomAdvertiser.startAdvertising(
             room = newRoom,
@@ -178,7 +192,7 @@ class VoiceRoomManager(
         // Observe host members within session scope
         getOrCreateSessionScope().launch {
             server.members.collect { membersList ->
-                _uiState.value = _uiState.value.copy(members = membersList)
+                _uiState.value = _uiState.value.copy(members = mergeMemberSpeaking(membersList))
                 if (membersList.size > 1) {
                     roomAdvertiser.updateRoom(newRoom.copy(members = membersList))
                 }
@@ -250,7 +264,11 @@ class VoiceRoomManager(
                         _uiState.value = _uiState.value.copy(status = RoomSessionStatus.AUTHENTICATING)
                     }
                     is ConnectionState.Connected -> {
-                        _uiState.value = _uiState.value.copy(status = RoomSessionStatus.CONNECTED)
+                        val assignedId = client.assignedMemberId
+                        _uiState.value = _uiState.value.copy(
+                            status = RoomSessionStatus.CONNECTED,
+                            userId = assignedId ?: _uiState.value.userId
+                        )
                         startAudioPipelineForClient(client)
                         context?.let {
                             try {
@@ -322,7 +340,7 @@ class VoiceRoomManager(
         // Observe client member list
         sessionScope.launch {
             client.members.collect { membersList ->
-                _uiState.value = _uiState.value.copy(members = membersList)
+                _uiState.value = _uiState.value.copy(members = mergeMemberSpeaking(membersList))
             }
         }
 
@@ -357,6 +375,8 @@ class VoiceRoomManager(
             members = emptyList(),
             isMuted = false,
             isPttPressed = false,
+            isOpenMic = false,
+            isDeafened = false,
             pttState = PttState.LISTENING,
             pinPrompt = null,
             errorMessage = null
@@ -364,16 +384,17 @@ class VoiceRoomManager(
     }
 
     fun setMuted(muted: Boolean) {
+        val transmitting = !muted && (_uiState.value.isOpenMic || _uiState.value.isPttPressed)
         val newPttState = when {
             muted -> PttState.MUTED
-            _uiState.value.isPttPressed -> PttState.TALKING
+            transmitting -> PttState.TALKING
             else -> PttState.LISTENING
         }
         _uiState.value = _uiState.value.copy(
             isMuted = muted,
             pttState = newPttState
         )
-        micCapture.setMuted(muted || !_uiState.value.isPttPressed)
+        micCapture.setMuted(!transmitting)
     }
 
     fun toggleMute() {
@@ -381,17 +402,49 @@ class VoiceRoomManager(
     }
 
     fun setPttPressed(pressed: Boolean) {
+        if (_uiState.value.isOpenMic && pressed) {
+            return
+        }
         val isMuted = _uiState.value.isMuted
+        val transmitting = !isMuted && (_uiState.value.isOpenMic || pressed)
         val newPttState = when {
             isMuted -> PttState.MUTED
-            pressed -> PttState.TALKING
+            transmitting -> PttState.TALKING
             else -> PttState.LISTENING
         }
         _uiState.value = _uiState.value.copy(
-            isPttPressed = pressed,
+            isPttPressed = pressed && !_uiState.value.isOpenMic,
             pttState = newPttState
         )
-        micCapture.setMuted(isMuted || !pressed)
+        micCapture.setMuted(!transmitting)
+    }
+
+    fun setOpenMic(enabled: Boolean) {
+        val isMuted = _uiState.value.isMuted
+        val transmitting = enabled && !isMuted
+        _uiState.value = _uiState.value.copy(
+            isOpenMic = enabled,
+            isPttPressed = if (enabled) false else _uiState.value.isPttPressed,
+            pttState = when {
+                isMuted -> PttState.MUTED
+                transmitting || (!enabled && _uiState.value.isPttPressed && !isMuted) -> PttState.TALKING
+                else -> PttState.LISTENING
+            }
+        )
+        micCapture.setMuted(isMuted || (!enabled && !_uiState.value.isPttPressed))
+    }
+
+    fun toggleOpenMic() {
+        setOpenMic(!_uiState.value.isOpenMic)
+    }
+
+    fun setDeafened(deafened: Boolean) {
+        _uiState.value = _uiState.value.copy(isDeafened = deafened)
+        speaker.setVolume(if (deafened) 0.0f else 1.0f)
+    }
+
+    fun toggleDeafen() {
+        setDeafened(!_uiState.value.isDeafened)
     }
 
     fun togglePtt() {
@@ -421,20 +474,28 @@ class VoiceRoomManager(
                     payload = encryptedPayload
                 )
                 server.broadcastPacket(packet)
+                markMemberSpeaking(currentState.userId)
             }
         }
+        micCapture.setMuted(true)
         micCapture.startRecording()
         speaker.start()
+        speaker.setVolume(if (_uiState.value.isDeafened) 0.0f else 1.0f)
+        startSpeakingDecayLoop()
 
-        getOrCreateSessionScope().launch {
+        getOrCreateSessionScope().launch(Dispatchers.IO) {
             server.incomingAudioPackets.collect { packet ->
                 val currentState = _uiState.value
                 if (packet.senderId != currentState.userId) {
                     try {
                         val aad = SessionCrypto.buildAad(packet.type, packet.senderId, packet.sequenceNumber)
                         val decryptedFrame = SessionCrypto.decrypt(packet.payload, server.sessionKey, aad)
-                        speaker.playAudioFrame(decryptedFrame)
-                        markMemberSpeaking(packet.senderId)
+                        if (!currentState.isDeafened) {
+                            speaker.playAudioFrame(decryptedFrame)
+                        }
+                        withContext(Dispatchers.Default) {
+                            markMemberSpeaking(packet.senderId)
+                        }
                     } catch (e: Exception) {
                         Log.e(TAG, "Error decrypting audio on host", e)
                     }
@@ -448,12 +509,16 @@ class VoiceRoomManager(
             val currentState = _uiState.value
             if (currentState.pttState == PttState.TALKING) {
                 client.sendAudioPacket(rawAudioFrame)
+                markMemberSpeaking(client.assignedMemberId ?: currentState.userId)
             }
         }
+        micCapture.setMuted(true)
         micCapture.startRecording()
         speaker.start()
+        speaker.setVolume(if (_uiState.value.isDeafened) 0.0f else 1.0f)
+        startSpeakingDecayLoop()
 
-        getOrCreateSessionScope().launch {
+        getOrCreateSessionScope().launch(Dispatchers.IO) {
             client.incomingAudioPackets.collect { packet ->
                 val currentState = _uiState.value
                 val selfId = client.assignedMemberId ?: currentState.userId
@@ -463,8 +528,12 @@ class VoiceRoomManager(
                         try {
                             val aad = SessionCrypto.buildAad(packet.type, packet.senderId, packet.sequenceNumber)
                             val decryptedFrame = SessionCrypto.decrypt(packet.payload, key, aad)
-                            speaker.playAudioFrame(decryptedFrame)
-                            markMemberSpeaking(packet.senderId)
+                            if (!currentState.isDeafened) {
+                                speaker.playAudioFrame(decryptedFrame)
+                            }
+                            withContext(Dispatchers.Default) {
+                                markMemberSpeaking(packet.senderId)
+                            }
                         } catch (e: Exception) {
                             Log.e(TAG, "Error decrypting audio on client", e)
                         }
@@ -474,12 +543,35 @@ class VoiceRoomManager(
         }
     }
 
+    private fun startSpeakingDecayLoop() {
+        getOrCreateSessionScope().launch {
+            while (isActive) {
+                delay(200L)
+                refreshSpeakingMembers(force = true)
+            }
+        }
+    }
+
+    private fun mergeMemberSpeaking(membersList: List<Member>): List<Member> {
+        val speakingIds = _uiState.value.members.filter { it.isSpeaking }.map { it.id }.toSet()
+        if (speakingIds.isEmpty()) return membersList
+        return membersList.map { member ->
+            if (member.id in speakingIds) member.copy(isSpeaking = true) else member
+        }
+    }
+
     private fun markMemberSpeaking(senderId: String) {
         val now = System.currentTimeMillis()
         speakingMap[senderId] = now
 
         // Throttle UI updates to max 10 Hz (once per 100ms)
         if (now - lastSpeakingUpdateMs < 100L) return
+        refreshSpeakingMembers(force = false)
+    }
+
+    private fun refreshSpeakingMembers(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSpeakingUpdateMs < 100L) return
 
         val currentMembers = _uiState.value.members
         var hasChanges = false
@@ -512,8 +604,9 @@ class VoiceRoomManager(
         hostServer = null
 
         clientConnection?.leave()
-        clientConnection?.disconnect()
         clientConnection = null
+        speaker.setVolume(1.0f)
+        micCapture.setMuted(true)
     }
 
     companion object {

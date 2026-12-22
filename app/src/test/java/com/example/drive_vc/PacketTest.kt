@@ -84,4 +84,20 @@ class PacketTest {
         }
         assertEquals("Expected IllegalArgumentException for oversized payload", true, threw)
     }
+
+    @Test
+    fun testSenderIdCapEnforced() {
+        val oversizedId = "x".repeat(Packet.MAX_SENDER_ID_BYTES + 1)
+        var writeThrew = false
+        try {
+            Packet(PacketType.AUDIO, oversizedId, payload = byteArrayOf(1)).toByteArray()
+        } catch (_: IllegalArgumentException) {
+            writeThrew = true
+        }
+        assertEquals(true, writeThrew)
+
+        val valid = Packet(PacketType.AUDIO, "member-ok", payload = byteArrayOf(1, 2, 3)).toByteArray()
+        val parsed = Packet.fromByteArray(valid)
+        assertEquals("member-ok", parsed.senderId)
+    }
 }
