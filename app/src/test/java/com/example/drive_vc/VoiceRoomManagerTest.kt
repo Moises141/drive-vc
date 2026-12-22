@@ -1,6 +1,7 @@
 package com.example.drive_vc
 
 import com.example.drive_vc.ble.DiscoveredRoom
+import com.example.drive_vc.ble.RoomScanner
 import com.example.drive_vc.manager.PttState
 import com.example.drive_vc.manager.RoomRole
 import com.example.drive_vc.manager.RoomSessionStatus
@@ -196,6 +197,28 @@ class VoiceRoomManagerTest {
 
         manager.resetError()
         assertNull(manager.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun testJoinExpiredRoomFailsCleanly() {
+        val scanner = RoomScanner(bluetoothAdapter = null, staleTimeoutMs = 1_000L)
+        val room = Room(id = "room_ghost", name = "Closed Convoy", hostId = "h1", hostAlias = "Lead")
+        val recorded = scanner.recordRoom(
+            room = room,
+            deviceAddress = "AA:BB:CC:DD:EE:FF",
+            rssi = -60,
+            nowMs = System.currentTimeMillis() - 5_000L
+        )
+        manager = VoiceRoomManager(context = null, roomScanner = scanner, bluetoothAdapter = null)
+
+        manager.joinRoom(recorded)
+
+        val state = manager.uiState.value
+        assertEquals(RoomSessionStatus.ERROR, state.status)
+        assertNotNull(state.errorMessage)
+        assertTrue(state.errorMessage!!.contains("no longer available"))
+        assertNull(state.currentRoom)
+        scanner.stopExpirationTicker()
     }
 
     @Test

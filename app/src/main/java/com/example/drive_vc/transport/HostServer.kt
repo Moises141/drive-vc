@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothServerSocket
 import android.bluetooth.BluetoothSocket
+import android.os.Build
 import android.util.Log
 import com.example.drive_vc.ble.DriveVcConstants
 import com.example.drive_vc.model.Member
@@ -42,6 +43,9 @@ class HostServer(
     private val handshakeTimeoutMs: Long = DEFAULT_HANDSHAKE_TIMEOUT_MS
 ) {
     private var serverSocket: BluetoothServerSocket? = null
+    private var l2capServerSocket: BluetoothServerSocket? = null
+    @Volatile var l2capPsm: Int = 0
+        private set
     @Volatile private var isRunning = false
     private val serverJob = SupervisorJob()
     private val scope = CoroutineScope(Dispatchers.IO + serverJob)
@@ -68,39 +72,60 @@ class HostServer(
             Log.e(TAG, "Bluetooth adapter not available or disabled")
             return false
         }
-        isRunning = true
-        scope.launch {
+        var bound = false
+        if (Build.VERSION.SDK_INT >= DriveVcConstants.L2CAP_MIN_SDK) {
             try {
-                val listeningSocket = bluetoothAdapter.listenUsingInsecureRfcommWithServiceRecord(
-                    "Drive_VC_Audio", DriveVcConstants.RFCOMM_UUID
-                )
-                if (!isRunning) {
-                    try {
-                        listeningSocket.close()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error closing server socket after stop", e)
-                    }
-                    return@launch
-                }
-                serverSocket = listeningSocket
-                Log.d(TAG, "HostServer listening on RFCOMM...")
-                while (isRunning) {
-                    val socket = try {
-                        serverSocket?.accept()
-                    } catch (e: IOException) {
-                        if (!isRunning) break
-                        Log.e(TAG, "Server socket accept failed", e)
-                        null
-                    }
-                    if (socket != null) handleNewSocket(socket)
-                }
+                val l2capSocket = bluetoothAdapter.listenUsingInsecureL2capChannel()
+                l2capServerSocket = l2capSocket
+                l2capPsm = l2capSocket.psm
+                bound = true
+                Log.d(TAG, "HostServer listening on LE L2CAP PSM $l2capPsm")
             } catch (e: Exception) {
-                Log.e(TAG, "Error in HostServer listen loop", e)
-            } finally {
-                stopServer()
+                l2capServerSocket = null
+                l2capPsm = 0
+                Log.e(TAG, "Unable to open LE L2CAP server socket", e)
             }
         }
+        try {
+            serverSocket = bluetoothAdapter.listenUsingInsecureRfcommWithServiceRecord(
+                "Drive_VC_Audio", DriveVcConstants.RFCOMM_UUID
+            )
+            bound = true
+            Log.d(TAG, "HostServer listening on RFCOMM...")
+        } catch (e: Exception) {
+            serverSocket = null
+            Log.e(TAG, "Unable to open RFCOMM server socket", e)
+        }
+        if (!bound) {
+            stopServer()
+            return false
+        }
+
+        isRunning = true
+        l2capServerSocket?.let { listeningSocket ->
+            scope.launch { acceptLoop(listeningSocket, "L2CAP") }
+        }
+        serverSocket?.let { listeningSocket ->
+            scope.launch { acceptLoop(listeningSocket, "RFCOMM") }
+        }
         return true
+    }
+
+    private fun acceptLoop(listeningSocket: BluetoothServerSocket, label: String) {
+        try {
+            while (isRunning) {
+                val socket = try {
+                    listeningSocket.accept()
+                } catch (e: IOException) {
+                    if (!isRunning) break
+                    Log.e(TAG, "$label server socket accept failed", e)
+                    null
+                }
+                if (socket != null) handleNewSocket(socket)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in HostServer $label listen loop", e)
+        }
     }
 
     private fun handleNewSocket(socket: BluetoothSocket) {
@@ -117,9 +142,16 @@ class HostServer(
         try {
             serverSocket?.close()
         } catch (e: Exception) {
-            Log.e(TAG, "Error closing server socket", e)
+            Log.e(TAG, "Error closing RFCOMM server socket", e)
+        }
+        try {
+            l2capServerSocket?.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing L2CAP server socket", e)
         }
         serverSocket = null
+        l2capServerSocket = null
+        l2capPsm = 0
         connectedClients.values.forEach { it.close() }
         connectedClients.clear()
         replayWindow.clear()

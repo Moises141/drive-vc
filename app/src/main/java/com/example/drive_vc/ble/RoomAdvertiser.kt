@@ -15,7 +15,8 @@ import java.io.DataOutputStream
 import java.nio.ByteBuffer
 
 class RoomAdvertiser(
-    private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null }
+    private val bluetoothAdapter: BluetoothAdapter? = try { BluetoothAdapter.getDefaultAdapter() } catch (e: Throwable) { null },
+    private val context: android.content.Context? = null
 ) {
 
     private var advertiser: BluetoothLeAdvertiser? = null
@@ -53,11 +54,13 @@ class RoomAdvertiser(
             .build()
 
         val serviceUuid = ParcelUuid(DriveVcConstants.SERVICE_UUID)
-        val classicMac = room.hostBluetoothAddress
-            .takeIf { isValidClassicMac(it) }
-            ?: runCatching { adapter.address }.getOrNull()
-                ?.takeIf { isValidClassicMac(it) }
-        val mfgPayload = encodeRoomData(room, classicMac = classicMac)
+        val classicMac = ClassicMacResolver.normalize(room.hostBluetoothAddress)
+            ?: ClassicMacResolver.resolve(adapter, context)
+        val advertiseRoom = room.copy(
+            hostBluetoothAddress = classicMac.orEmpty(),
+            l2capPsm = room.l2capPsm.coerceIn(0, 0xFFFF)
+        )
+        val mfgPayload = encodeRoomData(advertiseRoom, classicMac = classicMac)
 
         // Primary advert holds only the Service UUID so it stays well within 31 bytes.
         // Note: DriveVcConstants.SERVICE_UUID compresses to 2 bytes (SIG base UUID range).
@@ -124,12 +127,15 @@ class RoomAdvertiser(
 
     companion object {
         private const val TAG = "RoomAdvertiser"
-        const val FORMAT_VERSION = 2
+        const val FORMAT_VERSION = 3
+        const val FORMAT_VERSION_V2 = 2
         private const val FLAG_IS_LOCKED = 0x01
         private const val FLAG_HAS_CLASSIC_MAC = 0x02
+        private const val FLAG_HAS_L2CAP_PSM = 0x04
         const val MAX_MFG_PAYLOAD_BYTES = 27
         private const val FIXED_HEADER_BYTES = 11
         private const val MAC_BYTES = 6
+        private const val PSM_BYTES = 2
         private const val NAME_LEN_BYTES = 1
         private const val PLACEHOLDER_MAC = "02:00:00:00:00:00"
 
@@ -185,10 +191,15 @@ class RoomAdvertiser(
         fun encodeRoomData(room: Room, classicMac: String? = null): ByteArray {
             val baos = ByteArrayOutputStream(MAX_MFG_PAYLOAD_BYTES)
             val dos = DataOutputStream(baos)
-            val includeMac = isValidClassicMac(classicMac)
+            val resolvedMac = ClassicMacResolver.normalize(classicMac)
+                ?: ClassicMacResolver.normalize(room.hostBluetoothAddress)
+            val includeMac = resolvedMac != null
+            val psm = room.l2capPsm.coerceIn(0, 0xFFFF)
+            val includePsm = psm > 0
             var flags = 0
             if (room.isLocked) flags = flags or FLAG_IS_LOCKED
             if (includeMac) flags = flags or FLAG_HAS_CLASSIC_MAC
+            if (includePsm) flags = flags or FLAG_HAS_L2CAP_PSM
             val versionAndFlags = ((FORMAT_VERSION and 0x0F) shl 4) or (flags and 0x0F)
             val memberCount = room.members.size.coerceIn(0, 255)
             val maxMembers = room.maxMembers.coerceIn(1, 255)
@@ -198,9 +209,13 @@ class RoomAdvertiser(
             dos.writeByte(maxMembers)
             dos.writeInt(room.id.hashCode())
             dos.writeInt(room.hostId.hashCode())
-            if (includeMac) dos.write(encodeMacAddress(requireNotNull(classicMac)))
+            if (includeMac) dos.write(encodeMacAddress(requireNotNull(resolvedMac)))
+            if (includePsm) dos.writeShort(psm)
 
-            val overhead = FIXED_HEADER_BYTES + (if (includeMac) MAC_BYTES else 0) + NAME_LEN_BYTES
+            val overhead = FIXED_HEADER_BYTES +
+                (if (includeMac) MAC_BYTES else 0) +
+                (if (includePsm) PSM_BYTES else 0) +
+                NAME_LEN_BYTES
             val nameBytes = truncateUtf8Safe(room.name, (MAX_MFG_PAYLOAD_BYTES - overhead).coerceAtLeast(0))
             dos.writeByte(nameBytes.size)
             dos.write(nameBytes)
@@ -215,10 +230,57 @@ class RoomAdvertiser(
         ): Room? {
             if (data.isEmpty()) return null
             val version = (data[0].toInt() and 0xFF) ushr 4
-            return if (version == FORMAT_VERSION) {
-                decodeV2(data, fallbackAddress = deviceAddress)
-            } else {
-                decodeLegacyV1(data, deviceAddress = deviceAddress)
+            return when (version) {
+                FORMAT_VERSION -> decodeV3(data)
+                FORMAT_VERSION_V2 -> decodeV2(data, fallbackAddress = deviceAddress)
+                else -> decodeLegacyV1(data, deviceAddress = deviceAddress)
+            }
+        }
+
+        private fun decodeV3(data: ByteArray): Room? {
+            if (data.size < FIXED_HEADER_BYTES + NAME_LEN_BYTES) return null
+            return try {
+                val buffer = ByteBuffer.wrap(data)
+                val versionAndFlags = buffer.get().toInt() and 0xFF
+                val flags = versionAndFlags and 0x0F
+                val isLocked = (flags and FLAG_IS_LOCKED) != 0
+                val hasClassicMac = (flags and FLAG_HAS_CLASSIC_MAC) != 0
+                val hasL2capPsm = (flags and FLAG_HAS_L2CAP_PSM) != 0
+                val memberCount = buffer.get().toInt() and 0xFF
+                val maxMembers = (buffer.get().toInt() and 0xFF).coerceAtLeast(1)
+                val roomIdHash = buffer.int
+                val hostIdHash = buffer.int
+                val hostAddress = if (hasClassicMac) {
+                    if (buffer.remaining() < MAC_BYTES + NAME_LEN_BYTES) return null
+                    val macBytes = ByteArray(MAC_BYTES)
+                    buffer.get(macBytes)
+                    decodeMacAddress(macBytes)
+                } else ""
+                val l2capPsm = if (hasL2capPsm) {
+                    if (buffer.remaining() < PSM_BYTES + NAME_LEN_BYTES) return null
+                    buffer.short.toInt() and 0xFFFF
+                } else 0
+                val nameLen = buffer.get().toInt() and 0xFF
+                if (buffer.remaining() < nameLen) return null
+                val nameBytes = ByteArray(nameLen)
+                buffer.get(nameBytes)
+                val roomName = String(nameBytes, Charsets.UTF_8)
+                val advertisedMembers = List(memberCount) { idx ->
+                    Member(id = "peer_$idx", alias = if (idx == 0) "Host" else "Member", isHost = idx == 0)
+                }
+                Room(
+                    id = "room_$roomIdHash",
+                    name = roomName,
+                    hostId = "host_$hostIdHash",
+                    hostAlias = "Host",
+                    hostBluetoothAddress = hostAddress,
+                    l2capPsm = l2capPsm,
+                    isLocked = isLocked,
+                    maxMembers = maxMembers,
+                    members = advertisedMembers
+                )
+            } catch (e: Exception) {
+                null
             }
         }
 

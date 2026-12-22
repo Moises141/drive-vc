@@ -2,8 +2,11 @@ package com.example.drive_vc.transport
 
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothSocket
+import android.os.Build
 import android.util.Log
 import com.example.drive_vc.ble.DriveVcConstants
+import com.example.drive_vc.ble.RoomTransport
 import com.example.drive_vc.model.Member
 import com.example.drive_vc.model.Packet
 import com.example.drive_vc.model.PacketType
@@ -44,15 +47,28 @@ class ClientConnection private constructor(
     private val clientAlias: String,
     private val pin: String,
     private val transportFactory: (suspend () -> TransportSocket)?,
-    private val handshakeTimeoutMs: Long
+    private val handshakeTimeoutMs: Long,
+    private val l2capPsm: Int = 0,
+    private val preferredTransport: RoomTransport = RoomTransport.RFCOMM
 ) {
 
     constructor(
         device: BluetoothDevice,
         clientId: String,
         clientAlias: String,
-        pin: String = ""
-    ) : this(device, clientId, clientAlias, pin, null, DEFAULT_HANDSHAKE_TIMEOUT_MS)
+        pin: String = "",
+        l2capPsm: Int = 0,
+        preferredTransport: RoomTransport = RoomTransport.RFCOMM
+    ) : this(
+        device,
+        clientId,
+        clientAlias,
+        pin,
+        null,
+        DEFAULT_HANDSHAKE_TIMEOUT_MS,
+        l2capPsm,
+        preferredTransport
+    )
 
     @Volatile
     private var transport: TransportSocket? = null
@@ -95,12 +111,7 @@ class ClientConnection private constructor(
                     transportFactory.invoke()
                 } else {
                     val btDevice = requireNotNull(device) { "BluetoothDevice is required" }
-                    val socket = btDevice.createInsecureRfcommSocketToServiceRecord(
-                        DriveVcConstants.RFCOMM_UUID
-                    )
-                    socket.connect()
-                    Log.d(TAG, "Connected RFCOMM socket")
-                    BluetoothTransportSocket(socket)
+                    BluetoothTransportSocket(connectPreferredSocket(btDevice))
                 }
                 transport = createdTransport
                 startWriter(createdTransport)
@@ -112,6 +123,39 @@ class ClientConnection private constructor(
                 closeSession(ConnectionState.Error(e.message ?: "Connection failed"))
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectPreferredSocket(device: BluetoothDevice): BluetoothSocket {
+        return ClientSocketConnector.connect(
+            preferredTransport = preferredTransport,
+            l2capPsm = l2capPsm,
+            sdkInt = Build.VERSION.SDK_INT,
+            connectL2cap = {
+                val l2capSocket = device.createInsecureL2capChannel(l2capPsm)
+                try {
+                    l2capSocket.connect()
+                    Log.d(TAG, "Connected LE L2CAP socket on PSM $l2capPsm")
+                    l2capSocket
+                } catch (e: Exception) {
+                    runCatching { l2capSocket.close() }
+                    throw e
+                }
+            },
+            connectRfcomm = {
+                val rfcommSocket = device.createInsecureRfcommSocketToServiceRecord(
+                    DriveVcConstants.RFCOMM_UUID
+                )
+                try {
+                    rfcommSocket.connect()
+                    Log.d(TAG, "Connected RFCOMM socket")
+                    rfcommSocket
+                } catch (e: Exception) {
+                    runCatching { rfcommSocket.close() }
+                    throw e
+                }
+            }
+        )
     }
 
     private fun startWriter(currentTransport: TransportSocket) {
