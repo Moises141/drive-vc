@@ -49,5 +49,6 @@ data class VoiceRoomUiState(
     val isScanning: Boolean = false,
     val backgroundScanEnabled: Boolean = false,
     val pinPrompt: PinAuthPrompt? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val requestEnableBluetooth: Boolean = false
 )

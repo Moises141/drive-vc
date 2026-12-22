@@ -43,13 +43,20 @@ class RoomScanner(
         onRoomDiscovered: ((DiscoveredRoom) -> Unit)? = null,
         onScanFailed: ((Int) -> Unit)? = null
     ) {
-        if (bluetoothAdapter == null || !bluetoothAdapter.isEnabled) {
+        if (bluetoothAdapter == null) {
+            Log.e(TAG, "BLE scan failed: Bluetooth adapter is unavailable")
+            onScanFailed?.invoke(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED)
+            return
+        }
+        if (!bluetoothAdapter.isEnabled) {
+            Log.e(TAG, "BLE scan failed: Bluetooth is turned off")
             onScanFailed?.invoke(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED)
             return
         }
 
         scanner = bluetoothAdapter.bluetoothLeScanner
         if (scanner == null) {
+            Log.e(TAG, "BLE scan failed: BluetoothLeScanner is null (Bluetooth still starting or BLE central mode unsupported)")
             onScanFailed?.invoke(ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED)
             return
         }
@@ -99,7 +106,7 @@ class RoomScanner(
             override fun onScanFailed(errorCode: Int) {
                 super.onScanFailed(errorCode)
                 isScanning = false
-                Log.e(TAG, "BLE Scan failed with error code: $errorCode")
+                Log.e(TAG, "BLE Scan failed: ${getErrorMessage(errorCode)}")
                 onScanFailed?.invoke(errorCode)
             }
         }
@@ -110,7 +117,7 @@ class RoomScanner(
             Log.d(TAG, "BLE Scan started successfully filtering by Drive_VC Service UUID")
         } catch (e: Exception) {
             isScanning = false
-            Log.e(TAG, "Exception starting BLE scan", e)
+            Log.e(TAG, "Exception starting BLE scan: ${getErrorMessage(ScanCallback.SCAN_FAILED_INTERNAL_ERROR)}", e)
             onScanFailed?.invoke(ScanCallback.SCAN_FAILED_INTERNAL_ERROR)
         }
     }
@@ -165,5 +172,25 @@ class RoomScanner(
     companion object {
         private const val TAG = "RoomScanner"
         const val ROOM_STALE_TIMEOUT_MS = 15_000L
+        // ScanCallback.SCAN_FAILED_SCANNING_TOO_FREQUENTLY (API 33)
+        private const val SCAN_FAILED_SCANNING_TOO_FREQUENTLY = 6
+
+        fun getErrorMessage(errorCode: Int): String {
+            return when (errorCode) {
+                ScanCallback.SCAN_FAILED_ALREADY_STARTED ->
+                    "A BLE scan is already running"
+                ScanCallback.SCAN_FAILED_APPLICATION_REGISTRATION_FAILED ->
+                    "The app could not register for BLE scanning"
+                ScanCallback.SCAN_FAILED_INTERNAL_ERROR ->
+                    "Internal Bluetooth system error while scanning"
+                ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED ->
+                    "BLE scanning is unavailable. Bluetooth may be off, still starting, or this device may not support BLE scanning"
+                ScanCallback.SCAN_FAILED_OUT_OF_HARDWARE_RESOURCES ->
+                    "The device is out of BLE scan resources"
+                SCAN_FAILED_SCANNING_TOO_FREQUENTLY ->
+                    "BLE scanning started too frequently. Wait a moment and try again"
+                else -> "Unknown BLE scan error (code $errorCode)"
+            }
+        }
     }
 }
