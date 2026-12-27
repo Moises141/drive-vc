@@ -150,7 +150,7 @@ fun RoomListScreen(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Image(
-                            painter = painterResource(id = R.drawable.placeholder),
+                            painter = painterResource(id = R.drawable.app_logo),
                             contentDescription = "Drive_VC Logo",
                             modifier = Modifier
                                 .size(40.dp)
