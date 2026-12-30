@@ -1,0 +1,61 @@
+name: Build & Publish APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25 (matches gradle/gradle-daemon-jvm.properties)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK Platform 36
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-36"
+
+      - name: Ensure gradlew is executable
+        run: chmod +x gradlew
+
+      - name: Build installable debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Prepare APK and checksum
+        run: |
+          mkdir -p dist
+          VERSION="${GITHUB_REF_NAME}"
+          OUT="dist/drive-vc-${VERSION}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$OUT"
+          (cd dist && sha256sum "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-vc-apk
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
